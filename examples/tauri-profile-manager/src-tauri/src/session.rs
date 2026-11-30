@@ -15,13 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use seleniumbase_rs::sb_cdp::{
-    Browser as CdpBrowser, BrowserContext, ContextOptions, Cookie, LaunchOptions, Page, Proxy,
-    SameSite,
+    Browser as CdpBrowser, BrowserContext, ContextOptions, Cookie, Interception, LaunchOptions,
+    Page, Proxy, Rule, SameSite,
 };
 use seleniumbase_rs::{BaseCase, BrowserConfig};
 use seleniumbase_rs_stealth::client::{PageFingerprintExt, StealthPlan};
 
-use crate::models::{BrowserCookie, Engine, Profile};
+use crate::models::{BrowserCookie, Engine, Profile, ReferrerRule};
 use crate::store::{build_config, resolve_fingerprint};
 
 /// Where screenshots go, relative to the working directory.
@@ -79,7 +79,7 @@ pub enum Session {
     /// Driven through WebDriver.
     WebDriver(Box<BaseCase>),
     /// Driven directly over the DevTools Protocol.
-    PureCdp(PureCdpSession),
+    PureCdp(Box<PureCdpSession>),
 }
 
 impl Session {
@@ -93,7 +93,7 @@ impl Session {
             Engine::WebDriver => launch_webdriver(profile, start_url).await,
             Engine::PureCdp => PureCdpSession::launch(profile, start_url)
                 .await
-                .map(Self::PureCdp),
+                .map(|session| Self::PureCdp(Box::new(session))),
         }
     }
 
@@ -316,6 +316,7 @@ pub struct PureCdpSession {
     browser: CdpBrowser,
     context: BrowserContext,
     page: Page,
+    _interception: Option<Interception>,
 }
 
 impl PureCdpSession {
@@ -353,10 +354,11 @@ impl PureCdpSession {
             .await
             .map_err(|e| at(Stage::Launch, e.to_string()))?;
         match prepare(&browser, &context, profile, config, start_url).await {
-            Ok(page) => Ok(Self {
+            Ok((page, interception)) => Ok(Self {
                 browser,
                 context,
                 page,
+                _interception: interception,
             }),
             Err(error) => {
                 let _ = context.dispose().await;
@@ -433,6 +435,9 @@ impl PureCdpSession {
 /// instead, so its password is answered for that context's tabs only.
 fn launch_options(profile: &Profile, config: &BrowserConfig) -> Result<LaunchOptions, String> {
     let mut builder = LaunchOptions::builder().headless(config.browser.headless);
+    if let Some(dir) = &profile.user_data_dir {
+        builder = builder.user_data_dir(dir);
+    }
     if let Some(user_agent) = &config.browser.user_agent {
         builder = builder.user_agent(user_agent.as_str());
     }
@@ -457,6 +462,23 @@ fn context_options(proxy: Option<&str>) -> Result<ContextOptions, String> {
     }
 }
 
+/// Compiles a profile's named/per-URL referrer rules into CDP interception [`Rule`]s.
+pub(crate) fn compile_referrer_rules(rules: &[ReferrerRule]) -> Vec<Rule> {
+    rules
+        .iter()
+        .map(|entry| {
+            let mut rule = match &entry.replace_with {
+                Some(value) => Rule::modify().set_header("Referer", value.clone()),
+                None => Rule::modify().remove_header("Referer"),
+            };
+            if let Some(policy) = &entry.policy {
+                rule = rule.set_header("Referrer-Policy", policy.clone());
+            }
+            rule.url(entry.url_match.clone())
+        })
+        .collect()
+}
+
 /// Opens the tab and gives it the profile's identity, cookies and start page.
 async fn prepare(
     browser: &CdpBrowser,
@@ -464,7 +486,7 @@ async fn prepare(
     profile: &Profile,
     config: &BrowserConfig,
     start_url: Option<&str>,
-) -> Result<Page, LaunchError> {
+) -> Result<(Page, Option<Interception>), LaunchError> {
     let page = context
         .new_page()
         .await
@@ -472,6 +494,20 @@ async fn prepare(
     apply_identity(browser, context, &page, profile, config)
         .await
         .map_err(|message| at(Stage::Overrides, message))?;
+    let interception = if profile.referrer_rules.is_empty() {
+        None
+    } else {
+        Some(
+            page.intercept(compile_referrer_rules(&profile.referrer_rules))
+                .await
+                .map_err(|e| {
+                    at(
+                        Stage::Overrides,
+                        format!("Failed to apply referrer rules: {e}"),
+                    )
+                })?,
+        )
+    };
     if !profile.cookies.is_empty() {
         set_page_cookies(&page, &profile.cookies)
             .await
@@ -482,7 +518,7 @@ async fn prepare(
             .await
             .map_err(|e| at(Stage::Open, e.to_string()))?;
     }
-    Ok(page)
+    Ok((page, interception))
 }
 
 /// Applies the fingerprint first and the profile's own settings after it, so
@@ -979,7 +1015,7 @@ mod tests {
         let session = start(&browser, &pure_cdp_profile(json!({})), None)
             .await
             .unwrap();
-        let mut session = Session::PureCdp(session);
+        let mut session = Session::PureCdp(Box::new(session));
 
         session.quit().await.unwrap();
 
@@ -991,11 +1027,11 @@ mod tests {
     async fn a_session_navigates_runs_scripts_and_sets_cookies() {
         let (browser, mock) = mocked();
         mock.reply("Runtime.evaluate", json!({ "result": { "value": 42 } }));
-        let mut session = Session::PureCdp(
+        let mut session = Session::PureCdp(Box::new(
             start(&browser, &pure_cdp_profile(json!({})), None)
                 .await
                 .unwrap(),
-        );
+        ));
 
         session.open("https://example.com/next").await.unwrap();
         let answer = session.execute_script("6 * 7").await.unwrap();
@@ -1053,11 +1089,11 @@ mod tests {
     #[tokio::test]
     async fn the_endpoint_of_a_pure_cdp_session_is_the_browsers_own() {
         let (browser, _mock) = mocked();
-        let session = Session::PureCdp(
+        let session = Session::PureCdp(Box::new(
             start(&browser, &pure_cdp_profile(json!({})), None)
                 .await
                 .unwrap(),
-        );
+        ));
 
         let (port, address) = session.debug_endpoint().expect("an endpoint");
 
@@ -1169,6 +1205,33 @@ mod tests {
         let profile = pure_cdp_profile(json!({ "latitude": 1.0, "longitude": 2.0 }));
 
         assert_eq!(geolocation(&profile), Some((1.0, 2.0, 100.0)));
+    }
+
+    #[test]
+    fn launch_options_apply_user_data_dir_and_referrer_rules_compile() {
+        let profile = pure_cdp_profile(json!({
+            "user_data_dir": "/tmp/sbrs-profile-persistent",
+            "referrer_rules": [
+                {
+                    "url_match": "https://shop.example/*",
+                    "replace_with": "https://shop.example/",
+                    "policy": "strict-origin-when-cross-origin"
+                },
+                {
+                    "url_match": "https://tracker.example/*",
+                    "replace_with": null
+                }
+            ]
+        }));
+        let config = build_config(&profile).unwrap();
+        let options = launch_options(&profile, &config).unwrap();
+        let dbg = format!("{options:?}");
+        assert!(
+            dbg.contains("/tmp/sbrs-profile-persistent"),
+            "expected user_data_dir in LaunchOptions: {dbg}"
+        );
+        let compiled = compile_referrer_rules(&profile.referrer_rules);
+        assert_eq!(compiled.len(), 2);
     }
 
     /// Needs Google Chrome or Chromium installed, so it only runs on request:
