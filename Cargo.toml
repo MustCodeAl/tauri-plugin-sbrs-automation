@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-sbrs-automation"
-version = "0.1.0"
+version = "0.2.0"
 description = "Drive a Tauri app's webview from seleniumbase-rs (sbrs) tests: a W3C WebDriver endpoint inside the app, on macOS, Windows and Linux"
 edition = "2024"
 rust-version = "1.100"

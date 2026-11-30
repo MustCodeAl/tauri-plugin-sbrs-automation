@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +86,16 @@ impl Engine {
 ///
 /// `Debug` hides everything that can hold a secret (proxy credentials,
 /// cookies and the external or fingerprint payloads), so a profile is safe to
+/// A `{ url_match, replace_with, policy }` referrer override rule saved with a profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferrerRule {
+    pub url_match: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_with: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+}
+
 /// log.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -121,6 +132,12 @@ pub struct Profile {
     /// Custom masking / anti-fingerprint settings for this profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<seleniumbase_rs_stealth::identity::Fingerprint>,
+    /// Optional persistent Chrome `user-data-dir` path for Pure CDP launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data_dir: Option<PathBuf>,
+    /// Optional per-URL referrer header rules applied on start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referrer_rules: Vec<ReferrerRule>,
 }
 
 impl fmt::Debug for Profile {
@@ -166,6 +183,8 @@ impl Profile {
             cookies: vec![],
             external_profile: new.external_profile,
             fingerprint: new.fingerprint,
+            user_data_dir: new.user_data_dir,
+            referrer_rules: new.referrer_rules,
         };
         profile.validate()?;
         Ok(profile)
@@ -183,6 +202,35 @@ impl Profile {
         }
         if self.engine.needs_container() && self.container_url.trim().is_empty() {
             return Err("A WebDriver profile needs a WebDriver URL".to_owned());
+        }
+        if let Some(ref dir) = self.user_data_dir {
+            let text = dir.to_string_lossy();
+            if text.trim().is_empty()
+                || text.contains('\0')
+                || dir.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(
+                    "user_data_dir must be non-empty without NUL or `..` segments".to_owned(),
+                );
+            }
+        }
+        for rule in &self.referrer_rules {
+            if rule.url_match.is_empty()
+                || rule
+                    .url_match
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!(
+                    "Invalid referrer rule url_match `{}`",
+                    rule.url_match
+                ));
+            }
+            for header in rule.replace_with.iter().chain(rule.policy.iter()) {
+                if header.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                    return Err("Referrer rule header values cannot contain line breaks".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -219,6 +267,12 @@ pub struct NewProfile {
     /// Custom masking / anti-fingerprint settings (partial payloads allowed).
     #[serde(default)]
     pub fingerprint: Option<seleniumbase_rs_stealth::identity::Fingerprint>,
+    /// Optional persistent Chrome `user-data-dir` path for Pure CDP launches.
+    #[serde(default)]
+    pub user_data_dir: Option<PathBuf>,
+    /// Optional per-URL referrer override rules.
+    #[serde(default)]
+    pub referrer_rules: Vec<ReferrerRule>,
 }
 
 /// Information returned after launching a profile.
@@ -490,5 +544,34 @@ mod tests {
 
         assert_eq!(profile.folder_id, "default");
         assert!(profile.cookies.is_empty());
+    }
+
+    #[test]
+    fn user_data_dir_traversal_and_bad_referrer_rules_are_refused() {
+        let bad_dir: NewProfile = serde_json::from_value(serde_json::json!({
+            "name": "BadDir",
+            "engine": "PureCdp",
+            "user_data_dir": "../escape",
+        }))
+        .unwrap();
+        assert!(Profile::from_new("p".to_owned(), bad_dir).is_err());
+
+        let bad_rule: NewProfile = serde_json::from_value(serde_json::json!({
+            "name": "BadRule",
+            "engine": "PureCdp",
+            "referrer_rules": [{ "url_match": "https://a.test/*", "replace_with": "bad\r\nheader" }],
+        }))
+        .unwrap();
+        assert!(Profile::from_new("p".to_owned(), bad_rule).is_err());
+
+        let ok_prof: NewProfile = serde_json::from_value(serde_json::json!({
+            "name": "Persisted",
+            "engine": "PureCdp",
+            "user_data_dir": "/tmp/sbrs-profile-persisted",
+            "referrer_rules": [{ "url_match": "https://shop.example/*", "replace_with": "https://shop.example/" }],
+        }))
+        .unwrap();
+        let created = Profile::from_new("p".to_owned(), ok_prof).unwrap();
+        assert_eq!(created.referrer_rules.len(), 1);
     }
 }

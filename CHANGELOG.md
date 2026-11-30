@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- **DevTools port readback & referrer rules (`src/cdp.rs`, `src/stealth.rs`)**: Added `cdp::devtools_port()`, `CdpStealthConfig::devtools_port()`, and `DevToolsChannel::{intercept, apply_referrer_rules}` (re-exporting `Interception` and `Rule`).
+- **Profile manager example (`examples/tauri-profile-manager`)**: Added `user_data_dir` and `referrer_rules` validation and launch/interception retention (`OpenWindows`).
+
 - The `stealth` feature and the profile-manager example track seleniumbase-rs `main` (the lockfiles hold the commit, and `tests/manifest.rs` checks they are the same commit) instead of tag `v0.7.0`. `BrowserConfig` is built with `BrowserConfig::builder()` and read through `browser` and `session`.
 
 - Breaking: `CdpStealthConfig::debugging_port`, `stealth_args` and `arg` are

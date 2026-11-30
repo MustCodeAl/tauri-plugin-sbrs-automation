@@ -165,6 +165,13 @@ pub fn enabled_port() -> Option<u16> {
     }
 }
 
+/// Alias for [`enabled_port`]: returns the DevTools debugging port enabled in
+/// this process, if any.
+#[must_use]
+pub fn devtools_port() -> Option<u16> {
+    enabled_port()
+}
+
 /// Chromium launch settings for CEF or WebView2 (feature `cdp`).
 ///
 /// ```
@@ -310,6 +317,12 @@ impl CdpStealthConfig {
             ENABLED_PORT.store(port, Ordering::Relaxed);
         }
         port
+    }
+
+    /// Alias for [`port`](Self::port): resolves and records the realized DevTools port.
+    #[must_use]
+    pub fn devtools_port(&self) -> Option<u16> {
+        self.port()
     }
 
     /// The port the debugger listens on, when the automation gate is on.
@@ -695,6 +708,7 @@ mod tests {
                 .debugging_port,
             Some(9333)
         );
+        assert_eq!(devtools_port(), enabled_port());
     }
 
     #[test]

@@ -694,6 +694,8 @@ async fn profile_import(state: web::Data<Arc<AppState>>, payload: web::Json<Valu
             cookies: vec![],
             external_profile: Some(params),
             fingerprint: None,
+            user_data_dir: None,
+            referrer_rules: vec![],
         }
     } else {
         return err(

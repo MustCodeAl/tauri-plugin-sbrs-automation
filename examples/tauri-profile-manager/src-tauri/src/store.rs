@@ -322,6 +322,8 @@ pub(crate) fn default_profiles() -> Vec<Profile> {
             cookies: vec![],
             external_profile: None,
             fingerprint: None,
+            user_data_dir: None,
+            referrer_rules: vec![],
         },
         Profile {
             id: "profile-b".into(),
@@ -342,6 +344,8 @@ pub(crate) fn default_profiles() -> Vec<Profile> {
             cookies: vec![],
             external_profile: None,
             fingerprint: None,
+            user_data_dir: None,
+            referrer_rules: vec![],
         },
     ]
 }

@@ -35,14 +35,16 @@ use crate::store::{build_config, resolve_fingerprint};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tauri::Webview;
-use tauri_plugin_sbrs_automation::stealth::{DevToolsChannel, SeleniumBaseError, cef};
+use tauri_plugin_sbrs_automation::stealth::{
+    DevToolsChannel, Interception, SeleniumBaseError, cef,
+};
 use tauri_runtime_cef::{
     AsCefWebviewDispatcher, DevToolsProtocol, WebviewCefExt, allocate_devtools_message_id,
 };
 use tracing::{error, warn};
 
-use crate::models::BrowserCookie;
-use crate::session::cookie_params;
+use crate::models::{BrowserCookie, ReferrerRule};
+use crate::session::{compile_referrer_rules, cookie_params};
 
 /// A proxy address a webview takes: `http`, `https` or `socks5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,13 +187,14 @@ fn fetch_answer(
     }
 }
 
-/// Sends the plan's overrides, then the profile's cookies.
+/// Sends the plan's overrides, then the profile's cookies and referrer rules.
 async fn prepare(
     channel: &DevToolsChannel,
     plan: &StealthPlan,
     cookies: &[BrowserCookie],
+    referrer_rules: &[ReferrerRule],
     answers_proxy: bool,
-) -> Result<(), SeleniumBaseError> {
+) -> Result<Option<Interception>, SeleniumBaseError> {
     channel.apply(plan).await?;
     if !cookies.is_empty() {
         let cookies: Vec<Value> = cookies.iter().map(cookie_params).collect();
@@ -200,6 +203,15 @@ async fn prepare(
             .execute("Network.setCookies", json!({ "cookies": cookies }))
             .await?;
     }
+    let interception = if referrer_rules.is_empty() {
+        None
+    } else {
+        Some(
+            channel
+                .intercept(compile_referrer_rules(referrer_rules))
+                .await?,
+        )
+    };
     if answers_proxy {
         // Every request pauses and every password prompt is asked of the
         // window; `answer_fetch` lets them go and answers the proxy's.
@@ -211,7 +223,7 @@ async fn prepare(
             )
             .await?;
     }
-    Ok(())
+    Ok(interception)
 }
 
 /// The page a window opens when it is given none.
@@ -239,6 +251,8 @@ pub struct ProfileWindow {
     /// password prompts with it, and with nothing else. Its `Debug` hides the
     /// password.
     pub proxy_login: Option<Proxy>,
+    /// Optional per-URL referrer header rules compiled onto the window channel.
+    pub referrer_rules: Vec<ReferrerRule>,
 }
 
 impl ProfileWindow {
@@ -273,6 +287,7 @@ impl ProfileWindow {
             cookies: profile.cookies.clone(),
             proxy,
             proxy_login,
+            referrer_rules: profile.referrer_rules.clone(),
         })
     }
 
@@ -295,6 +310,7 @@ impl ProfileWindow {
             cookies,
             proxy,
             proxy_login,
+            referrer_rules,
         } = self;
         let failed = |e: tauri::Error| format!("Could not open the window: {e}");
         let window = WindowBuilder::new(manager, &label)
@@ -342,16 +358,27 @@ impl ProfileWindow {
         manager
             .state::<OpenWindows>()
             .insert(&label, channel.clone());
+        let app_handle = manager.app_handle().clone();
         tauri::async_runtime::spawn(async move {
             // A window the plan could not reach stays off the site: it would
             // show the real browser.
-            if let Err(e) = prepare(&channel, &plan, &cookies, answers_proxy).await {
-                error!(window = %label, error = %e, "could not apply the profile's stealth: closing the window");
-                let _ = window.destroy();
-            } else if url.as_str() != BLANK
-                && let Err(e) = page.navigate(url)
-            {
-                error!(window = %label, error = %e, "could not go to the page");
+            match prepare(&channel, &plan, &cookies, &referrer_rules, answers_proxy).await {
+                Err(e) => {
+                    error!(window = %label, error = %e, "could not apply the profile's stealth: closing the window");
+                    let _ = window.destroy();
+                }
+                Ok(interception) => {
+                    if let Some(interception) = interception {
+                        app_handle
+                            .state::<OpenWindows>()
+                            .keep_interception(&label, interception);
+                    }
+                    if url.as_str() != BLANK
+                        && let Err(e) = page.navigate(url)
+                    {
+                        error!(window = %label, error = %e, "could not go to the page");
+                    }
+                }
             }
         });
         Ok(())
@@ -404,14 +431,26 @@ fn lay_out<R: Runtime>(
     });
 }
 
-/// The DevTools channel of every open profile window's page, by window label,
-/// for its toolbar.
 #[derive(Debug, Default)]
-pub struct OpenWindows(Mutex<HashMap<String, DevToolsChannel>>);
+struct OpenWindowEntry {
+    channel: Option<DevToolsChannel>,
+    interception: Option<Interception>,
+}
+
+/// The DevTools channel of every open profile window's page, by window label,
+/// for its toolbar, alongside active request interceptions kept alive for its lifetime.
+#[derive(Debug, Default)]
+pub struct OpenWindows(Mutex<HashMap<String, OpenWindowEntry>>);
 
 impl OpenWindows {
     fn insert(&self, window: &str, channel: DevToolsChannel) {
-        self.lock().insert(window.to_owned(), channel);
+        self.lock().entry(window.to_owned()).or_default().channel = Some(channel);
+    }
+
+    fn keep_interception(&self, window: &str, interception: Interception) {
+        if let Some(entry) = self.lock().get_mut(window) {
+            entry.interception = Some(interception);
+        }
     }
 
     fn remove(&self, window: &str) {
@@ -422,10 +461,12 @@ impl OpenWindows {
     /// when `toolbar` is not a profile window's toolbar.
     fn for_toolbar(&self, toolbar: &str) -> Option<DevToolsChannel> {
         let window = toolbar.strip_suffix("-toolbar")?;
-        self.lock().get(window).cloned()
+        self.lock()
+            .get(window)
+            .and_then(|entry| entry.channel.clone())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, DevToolsChannel>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenWindowEntry>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -709,12 +750,18 @@ mod tests {
 
     #[test]
     fn the_window_runs_the_profiles_fingerprint_script() {
-        let profile = masked();
+        let mut profile = masked();
+        profile.referrer_rules.push(ReferrerRule {
+            url_match: "https://example.com/*".to_owned(),
+            replace_with: Some("https://example.com/".to_owned()),
+            policy: Some("origin".to_owned()),
+        });
         let window = ProfileWindow::plan(&profile, Some("https://example.com/")).unwrap();
         let expected = StealthPlan::new(profile.fingerprint.as_ref().unwrap());
         assert_eq!(window.plan.init_script(), expected.init_script());
         assert_eq!(window.url.as_str(), "https://example.com/");
         assert_eq!(window.title, profile.name);
+        assert_eq!(window.referrer_rules.len(), 1);
     }
 
     #[test]

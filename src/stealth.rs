@@ -42,7 +42,7 @@ use tauri::{Manager, Runtime};
 
 pub use seleniumbase_rs::SeleniumBaseError;
 pub use seleniumbase_rs::sb_cdp::{
-    Browser, CdpInbox, CdpRequest, CdpTransport, Page, TransportError,
+    Browser, CdpInbox, CdpRequest, CdpTransport, Interception, Page, Rule, TransportError,
 };
 pub use seleniumbase_rs_stealth::client::StealthPlan;
 pub use seleniumbase_rs_stealth::identity::{Fingerprint, OsType};
@@ -141,6 +141,45 @@ impl DevToolsChannel {
     /// [`SeleniumBaseError::BrowserDisconnected`] when the channel is gone.
     pub async fn page(&self) -> Result<Page, SeleniumBaseError> {
         self.browser.default_page().await
+    }
+
+    /// Starts request interception on the webview's page with `rules`.
+    ///
+    /// Drop the returned [`Interception`] handle (or call `stop`) to disable interception.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SeleniumBaseError`] if preparing the page or enabling `Fetch` fails.
+    pub async fn intercept(&self, rules: Vec<Rule>) -> Result<Interception, SeleniumBaseError> {
+        self.page().await?.intercept(rules).await
+    }
+
+    /// Compiles `(url_match, replace_with)` pairs and an optional `Referrer-Policy`
+    /// directive into interception [`Rule`]s on this webview's page.
+    ///
+    /// When `replace_with` is `Some(value)`, outgoing matching requests receive `Referer: value`;
+    /// when `None`, the outgoing `Referer` header is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SeleniumBaseError`] if preparing the page or enabling `Fetch` fails.
+    pub async fn apply_referrer_rules(
+        &self,
+        pairs: &[(&str, Option<&str>)],
+        policy: Option<&str>,
+    ) -> Result<Interception, SeleniumBaseError> {
+        let mut rules = Vec::with_capacity(pairs.len());
+        for &(url_match, replace_with) in pairs {
+            let mut rule = match replace_with {
+                Some(value) => Rule::modify().set_header("Referer", value),
+                None => Rule::modify().remove_header("Referer"),
+            };
+            if let Some(directive) = policy {
+                rule = rule.set_header("Referrer-Policy", directive);
+            }
+            rules.push(rule.url(url_match));
+        }
+        self.intercept(rules).await
     }
 
     /// Ends the channel, as when the webview is destroyed: what waits for an
@@ -775,5 +814,42 @@ mod tests {
         assert_eq!(outcome(false, b"{}"), Err("{}".to_owned()));
         assert_eq!(event_params(b"not json"), Value::Null);
         assert_eq!(event_params(b""), json!({}));
+    }
+
+    #[tokio::test]
+    async fn devtools_channel_compiles_referrer_rules_over_fetch_enable() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let queue = Arc::clone(&calls);
+        let channel = webview2::channel(move |call| {
+            lock(&queue).push(call.method.clone());
+            // First two calls are Page.enable / Runtime.enable inside default_page/prepare;
+            // answer cleanly so Fetch.enable runs.
+            let reply = if call.method == "Target.getTargets" {
+                r#"{"targetInfos":[{"targetId":"T1","type":"page","url":"about:blank"}]}"#
+            } else if call.method == "Target.attachToTarget" {
+                r#"{"sessionId":"S1"}"#
+            } else {
+                r"{}"
+            };
+            call.reply.complete(true, reply);
+            Ok(())
+        });
+
+        let interception = channel
+            .apply_referrer_rules(
+                &[
+                    ("https://shop.example/*", Some("https://shop.example/")),
+                    ("https://analytics.example/*", None),
+                ],
+                Some("strict-origin-when-cross-origin"),
+            )
+            .await
+            .unwrap();
+        let seen = lock(&calls).clone();
+        assert!(
+            seen.iter().any(|m| m == "Fetch.enable"),
+            "expected Fetch.enable, saw {seen:?}"
+        );
+        drop(interception);
     }
 }
