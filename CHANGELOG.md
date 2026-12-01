@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **Sync with `seleniumbase-rs` `0.13.0` `ErrorKind` API (`src/stealth.rs`, `examples/tauri-profile-manager/src-tauri/src/storage.rs`)**: Re-exported `ErrorKind` from `stealth`, updated `DevToolsChannel` `# Errors` doc links and closed-channel test assertion to `ErrorKind::{CdpDriver, BrowserDisconnected}`, updated `StorageError::from` and vault error tests in `examples/tauri-profile-manager` to match `error.kind()` against `ErrorKind::Authentication` and construct errors via `SeleniumBaseError::{authentication, database}`, and updated `README.md` (`BaseCase::alert_text`).
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

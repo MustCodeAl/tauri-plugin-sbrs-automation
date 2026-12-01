@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use seleniumbase_rs::SeleniumBaseError;
 use seleniumbase_rs::storage::ProfileVault;
+use seleniumbase_rs::{ErrorKind, SeleniumBaseError};
 
 use crate::models::{Folder, Profile, StorageStatus, Tag};
 use crate::passphrase::{
@@ -89,9 +89,9 @@ impl std::error::Error for StorageError {}
 
 impl From<SeleniumBaseError> for StorageError {
     fn from(error: SeleniumBaseError) -> Self {
-        match error {
-            SeleniumBaseError::Authentication(_) => Self::WrongPassphrase,
-            other => Self::Vault(describe_vault_error(&other)),
+        match error.kind() {
+            ErrorKind::Authentication(_) => Self::WrongPassphrase,
+            _ => Self::Vault(describe_vault_error(&error)),
         }
     }
 }
@@ -935,19 +935,18 @@ mod tests {
 
     #[test]
     fn a_wrong_passphrase_error_is_recognised_and_other_errors_are_not() {
-        let wrong = StorageError::from(SeleniumBaseError::Authentication("anything".into()));
+        let wrong = StorageError::from(SeleniumBaseError::authentication("anything"));
         assert!(matches!(wrong, StorageError::WrongPassphrase));
 
-        let other = StorageError::from(SeleniumBaseError::Database("disk full".into()));
+        let other = StorageError::from(SeleniumBaseError::database("disk full"));
         assert!(matches!(other, StorageError::Vault(_)));
     }
 
     #[test]
     fn vault_errors_do_not_quote_the_value_that_broke_them() {
-        let error = SeleniumBaseError::Database(
+        let error = SeleniumBaseError::database(
             "profiles/p1 is not the expected document: invalid type: string \"hunter2\", \
-             expected a boolean"
-                .to_owned(),
+             expected a boolean",
         );
 
         let described = describe_vault_error(&error);
