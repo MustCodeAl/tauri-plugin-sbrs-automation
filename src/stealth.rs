@@ -40,10 +40,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use serde_json::{Value, json};
 use tauri::{Manager, Runtime};
 
-pub use seleniumbase_rs::SeleniumBaseError;
 pub use seleniumbase_rs::sb_cdp::{
     Browser, CdpInbox, CdpRequest, CdpTransport, Interception, Page, Rule, TransportError,
 };
+pub use seleniumbase_rs::{ErrorKind, SeleniumBaseError};
 pub use seleniumbase_rs_stealth::client::StealthPlan;
 pub use seleniumbase_rs_stealth::identity::{Fingerprint, OsType};
 
@@ -119,9 +119,9 @@ impl DevToolsChannel {
     ///
     /// # Errors
     ///
-    /// [`SeleniumBaseError::CdpDriver`] naming the command the webview refused
+    /// [`ErrorKind::CdpDriver`] naming the command the webview refused
     /// (the ones before it stay applied), or
-    /// [`SeleniumBaseError::BrowserDisconnected`] when the channel is gone.
+    /// [`ErrorKind::BrowserDisconnected`] when the channel is gone.
     pub async fn apply(&self, plan: &StealthPlan) -> Result<(), SeleniumBaseError> {
         for (method, params) in plan.overrides() {
             self.browser.execute(method, params.clone()).await?;
@@ -138,7 +138,7 @@ impl DevToolsChannel {
     /// # Errors
     ///
     /// What the webview answers to the preparing commands, or
-    /// [`SeleniumBaseError::BrowserDisconnected`] when the channel is gone.
+    /// [`ErrorKind::BrowserDisconnected`] when the channel is gone.
     pub async fn page(&self) -> Result<Page, SeleniumBaseError> {
         self.browser.default_page().await
     }
@@ -701,7 +701,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             outcome,
-            Err(SeleniumBaseError::BrowserDisconnected { .. })
+            Err(e) if matches!(e.kind(), ErrorKind::BrowserDisconnected { .. })
         ));
         assert!(!cef.channel.browser().is_connected());
     }
