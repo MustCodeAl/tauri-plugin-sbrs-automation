@@ -109,8 +109,22 @@ impl fmt::Display for PassphraseError {
 impl std::error::Error for PassphraseError {}
 
 /// A keychain failure, described without any secret.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct SecretStoreError(pub String);
+
+impl fmt::Debug for SecretStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SecretStoreError").field(&self.0).finish()
+    }
+}
+
+impl fmt::Display for SecretStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SecretStoreError {}
 
 /// One secret held by the platform: the vault passphrase.
 pub trait SecretStore {
@@ -267,11 +281,21 @@ pub(crate) mod memory {
         ForgetWrites,
     }
 
-    #[derive(Debug)]
     pub(crate) struct MemorySecretStore {
         secret: Mutex<Option<String>>,
         fault: Fault,
         writes: Mutex<u32>,
+    }
+
+    impl std::fmt::Debug for MemorySecretStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let has_secret = self.secret.lock().ok().is_some_and(|guard| guard.is_some());
+            f.debug_struct("MemorySecretStore")
+                .field("has_secret", &has_secret)
+                .field("fault", &self.fault)
+                .field("writes", &self.writes)
+                .finish()
+        }
     }
 
     impl MemorySecretStore {

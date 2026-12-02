@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,11 +15,90 @@ mod session;
 mod storage;
 mod store;
 
-use app_window::ProfileWindow;
+use app_window::{AppWindowError, ProfileWindow};
 use models::{NewProfile, Profile, RandomizeRequest, Randomized, SessionInfo, StorageStatus};
+use seleniumbase_rs::SeleniumBaseError;
 use seleniumbase_rs_stealth::identity::OsType;
-use session::Session;
-use store::{AppState, next_api_port};
+use session::{LaunchError, Session, SessionError};
+use store::{AppState, PersistError, next_api_port};
+
+#[derive(Debug)]
+struct CommandError {
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl serde::Serialize for CommandError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.message)
+    }
+}
+
+impl CommandError {
+    fn msg(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    fn from_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self {
+            message: source.to_string(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+impl From<PersistError> for CommandError {
+    fn from(error: PersistError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl From<LaunchError> for CommandError {
+    fn from(error: LaunchError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl From<SessionError> for CommandError {
+    fn from(error: SessionError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl From<AppWindowError> for CommandError {
+    fn from(error: AppWindowError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl From<SeleniumBaseError> for CommandError {
+    fn from(error: SeleniumBaseError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl From<String> for CommandError {
+    fn from(message: String) -> Self {
+        Self::msg(message)
+    }
+}
 
 /// Whether the profile vault opened, for the window to explain when it did not.
 #[command]
@@ -27,8 +107,8 @@ fn storage_status(state: State<'_, Arc<AppState>>) -> StorageStatus {
 }
 
 #[command]
-async fn list_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<Profile>, String> {
-    state.ensure_storage().map_err(|e| e.to_string())?;
+async fn list_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<Profile>, CommandError> {
+    state.ensure_storage()?;
     let profiles = state.profiles.lock().await.clone();
     info!(count = profiles.len(), "listed profiles");
     Ok(profiles)
@@ -38,19 +118,16 @@ async fn list_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<Profile>, 
 async fn create_profile(
     state: State<'_, Arc<AppState>>,
     new: NewProfile,
-) -> Result<Profile, String> {
+) -> Result<Profile, CommandError> {
     let profile = Profile::from_new(uuid::Uuid::new_v4().to_string(), new)?;
-    state
-        .add_profile(profile.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+    state.add_profile(profile.clone()).await?;
     info!(profile_id = %profile.id, name = %profile.name, "created profile");
     Ok(profile)
 }
 
 #[command]
-async fn delete_profile(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    state.delete_profile(&id).await.map_err(|e| e.to_string())?;
+async fn delete_profile(state: State<'_, Arc<AppState>>, id: String) -> Result<(), CommandError> {
+    state.delete_profile(&id).await?;
     info!(profile_id = %id, "deleted profile");
     Ok(())
 }
@@ -63,12 +140,11 @@ async fn randomize_fingerprint(
     id: String,
     os: Option<OsType>,
     seed: Option<u64>,
-) -> Result<Randomized, String> {
+) -> Result<Randomized, CommandError> {
     let randomized = state
         .randomize_fingerprint(&id, RandomizeRequest { os, seed })
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Profile not found".to_string())?;
+        .await?
+        .ok_or_else(|| CommandError::msg("Profile not found"))?;
     info!(profile_id = %id, os = ?randomized.os, "randomized fingerprint");
     Ok(randomized)
 }
@@ -78,22 +154,21 @@ async fn launch_profile(
     state: State<'_, Arc<AppState>>,
     id: String,
     start_url: Option<String>,
-) -> Result<SessionInfo, String> {
+) -> Result<SessionInfo, CommandError> {
     let profile = {
         let profiles = state.profiles.lock().await;
         profiles
             .iter()
             .find(|p| p.id == id)
             .cloned()
-            .ok_or_else(|| "Profile not found".to_string())?
+            .ok_or_else(|| CommandError::msg("Profile not found"))?
     };
 
     let session = Session::launch(&profile, start_url.as_deref())
         .await
         .inspect_err(
             |e| tracing::warn!(profile_id = %id, error = %e, "could not launch the profile"),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
     let session_id = store::make_session_id();
     let info = SessionInfo {
@@ -131,7 +206,7 @@ async fn open_profile_window<R: Runtime>(
     state: State<'_, Arc<AppState>>,
     id: String,
     url: Option<String>,
-) -> Result<(), String>
+) -> Result<(), CommandError>
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
 {
@@ -142,12 +217,12 @@ where
         .iter()
         .find(|p| p.id == id)
         .cloned()
-        .ok_or_else(|| "Profile not found".to_string())?;
+        .ok_or_else(|| CommandError::msg("Profile not found"))?;
     // A profile with no fingerprint gets one drawn for this machine's
     // system and saved first, as `Randomize` does, so the window never shows
     // the real browser and the profile keeps the same identity next time.
-    let _ = store::build_config(&profile).map_err(|error| error.to_string())?;
-    let profile = if store::resolve_fingerprint(&profile).is_some() {
+    let _ = models::build_config(&profile)?;
+    let profile = if models::resolve_fingerprint(&profile).is_some() {
         profile
     } else {
         let randomized = state
@@ -158,9 +233,8 @@ where
                     seed: None,
                 },
             )
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Profile not found".to_string())?;
+            .await?
+            .ok_or_else(|| CommandError::msg("Profile not found"))?;
         info!(profile_id = %id, os = ?randomized.os, "drew a fingerprint for the app window");
         randomized.profile
     };
@@ -176,7 +250,7 @@ where
 }
 
 #[command]
-async fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<SessionInfo>, String> {
+async fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<SessionInfo>, CommandError> {
     Ok(state.session_info.lock().await.values().cloned().collect())
 }
 
@@ -185,24 +259,24 @@ async fn navigate_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     url: String,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
-        .ok_or_else(|| "Session not found".to_string())?;
-    session.open(&url).await
+        .ok_or_else(|| CommandError::msg("Session not found"))?;
+    Ok(session.open(&url).await?)
 }
 
 #[command]
 async fn take_screenshot(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, CommandError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
-        .ok_or_else(|| "Session not found".to_string())?;
-    session.screenshot().await
+        .ok_or_else(|| CommandError::msg("Session not found"))?;
+    Ok(session.screenshot().await?)
 }
 
 #[command]
@@ -212,18 +286,21 @@ async fn set_session_geolocation(
     latitude: f64,
     longitude: f64,
     accuracy: Option<f64>,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
-        .ok_or_else(|| "Session not found".to_string())?;
-    session
+        .ok_or_else(|| CommandError::msg("Session not found"))?;
+    Ok(session
         .set_geolocation(latitude, longitude, accuracy.unwrap_or(100.0))
-        .await
+        .await?)
 }
 
 #[command]
-async fn close_session(state: State<'_, Arc<AppState>>, session_id: String) -> Result<(), String> {
+async fn close_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), CommandError> {
     // Take the session out first, so closing a slow browser does not hold up
     // every other session.
     let mut session = state
@@ -231,7 +308,7 @@ async fn close_session(state: State<'_, Arc<AppState>>, session_id: String) -> R
         .lock()
         .await
         .remove(&session_id)
-        .ok_or_else(|| "Session not found".to_string())?;
+        .ok_or_else(|| CommandError::msg("Session not found"))?;
     state.session_info.lock().await.remove(&session_id);
     session.quit().await?;
     info!(session_id = %session_id, "closed session");
@@ -239,7 +316,7 @@ async fn close_session(state: State<'_, Arc<AppState>>, session_id: String) -> R
 }
 
 #[command]
-async fn api_base() -> Result<String, String> {
+async fn api_base() -> Result<String, CommandError> {
     Ok(format!("http://127.0.0.1:{}", next_api_port()))
 }
 
@@ -251,8 +328,8 @@ async fn control_profile_window<R: Runtime>(
     windows: State<'_, app_window::OpenWindows>,
     action: Option<app_window::PageAction>,
     address: Option<String>,
-) -> Result<(), String> {
-    app_window::control(&windows, webview.label(), action, address.as_deref()).await
+) -> Result<(), CommandError> {
+    Ok(app_window::control(&windows, webview.label(), action, address.as_deref()).await?)
 }
 
 /// Hands this run's API token to the app window.
@@ -261,7 +338,7 @@ async fn control_profile_window<R: Runtime>(
 /// app's own frontend. A web page can send requests to the loopback API but
 /// has no way to obtain the token they must carry.
 #[command]
-async fn api_token(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+async fn api_token(state: State<'_, Arc<AppState>>) -> Result<String, CommandError> {
     Ok(state.api_token.clone())
 }
 

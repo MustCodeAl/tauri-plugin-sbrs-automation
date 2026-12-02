@@ -189,22 +189,58 @@ impl DevToolsChannel {
     }
 }
 
+#[derive(Debug)]
+enum OutcomeError {
+    InvalidJson(serde_json::Error),
+    CommandFailed(String),
+}
+
+impl std::fmt::Display for OutcomeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidJson(error) => {
+                write!(
+                    f,
+                    "the webview answered with text that is not JSON: {error}"
+                )
+            }
+            Self::CommandFailed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for OutcomeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidJson(error) => Some(error),
+            Self::CommandFailed(_) => None,
+        }
+    }
+}
+
+impl OutcomeError {
+    fn into_message(self) -> String {
+        self.to_string()
+    }
+}
+
 /// The answer to a command: the `result` object when it succeeded, the
 /// browser's error message when not. An empty answer is an empty result.
-fn outcome(succeeded: bool, answer: &[u8]) -> Result<Value, String> {
+fn outcome(succeeded: bool, answer: &[u8]) -> Result<Value, OutcomeError> {
     let value = if answer.iter().all(u8::is_ascii_whitespace) {
         json!({})
     } else {
-        serde_json::from_slice::<Value>(answer)
-            .map_err(|error| format!("the webview answered with text that is not JSON: {error}"))?
+        serde_json::from_slice::<Value>(answer).map_err(OutcomeError::InvalidJson)?
     };
     if succeeded {
         Ok(value)
     } else {
-        Err(value
-            .get("message")
-            .and_then(Value::as_str)
-            .map_or_else(|| value.to_string(), str::to_owned))
+        Err(OutcomeError::CommandFailed(
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| value.to_string(), str::to_owned),
+        ))
     }
 }
 
@@ -213,7 +249,15 @@ fn event_params(params: &[u8]) -> Value {
     if params.iter().all(u8::is_ascii_whitespace) {
         return json!({});
     }
-    serde_json::from_slice(params).unwrap_or(Value::Null)
+    match serde_json::from_slice(params) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "tauri-plugin-sbrs-automation: ignoring non-JSON DevTools event params: {error}"
+            );
+            Value::Null
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -256,8 +300,8 @@ pub mod cef {
     //! ```
 
     use super::{
-        Arc, CdpInbox, CdpRequest, DevToolsChannel, HashMap, Mutex, TransportError, Value,
-        event_params, json, lock, outcome,
+        Arc, CdpInbox, CdpRequest, DevToolsChannel, HashMap, Mutex, OutcomeError, TransportError,
+        Value, event_params, json, lock, outcome,
     };
 
     /// CEF's request ids to the library's, for the commands in flight.
@@ -319,7 +363,10 @@ pub mod cef {
         pub fn method_result(&self, message_id: i32, success: bool, result: &[u8]) {
             let ours = lock(&self.ids).remove(&message_id);
             if let Some(id) = ours {
-                self.inbox.respond(id, outcome(success, result));
+                self.inbox.respond(
+                    id,
+                    outcome(success, result).map_err(OutcomeError::into_message),
+                );
             }
         }
 
@@ -366,7 +413,8 @@ pub mod webview2 {
     //! ```
 
     use super::{
-        Arc, CdpInbox, CdpRequest, DevToolsChannel, OnceLock, TransportError, event_params, outcome,
+        Arc, CdpInbox, CdpRequest, DevToolsChannel, OnceLock, OutcomeError, TransportError,
+        event_params, outcome,
     };
 
     /// The events the library's `Page` listens for: subscribe to each with
@@ -415,8 +463,11 @@ pub mod webview2 {
         /// was a success, `return_object_json` the JSON it gave, the method's
         /// result or, on failure, the error.
         pub fn complete(self, succeeded: bool, return_object_json: &str) {
-            self.inbox
-                .respond(self.id, outcome(succeeded, return_object_json.as_bytes()));
+            self.inbox.respond(
+                self.id,
+                outcome(succeeded, return_object_json.as_bytes())
+                    .map_err(OutcomeError::into_message),
+            );
         }
     }
 
@@ -811,7 +862,10 @@ mod tests {
     #[test]
     fn answers_that_are_not_json_are_errors_and_events_pass_as_null() {
         assert!(outcome(true, b"not json").is_err());
-        assert_eq!(outcome(false, b"{}"), Err("{}".to_owned()));
+        assert_eq!(
+            outcome(false, b"{}").map_err(OutcomeError::into_message),
+            Err("{}".to_owned())
+        );
         assert_eq!(event_params(b"not json"), Value::Null);
         assert_eq!(event_params(b""), json!({}));
     }

@@ -408,7 +408,11 @@ async fn screenshots(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
         "the page screenshot is {page_width} x {page_height}"
     );
     let button = sb.find_element("#e2e-twice").await?;
-    let element = button.screenshot_as_png().await?;
+    let element = button
+        .as_webdriver_element()
+        .ok_or("expected WebDriver element for screenshot")?
+        .screenshot_as_png()
+        .await?;
     let (width, height) = png_size(&element).ok_or("the element screenshot is not a PNG")?;
     assert!(
         width > 0 && height > 0 && width < page_width && height < page_height,
@@ -421,7 +425,11 @@ async fn screenshots(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     sb.execute_script("window.scrollTo({ top: 0, behavior: 'instant' });")
         .await?;
     let far = sb.find_element("#e2e-far").await?;
-    let shot = far.screenshot_as_png().await?;
+    let shot = far
+        .as_webdriver_element()
+        .ok_or("expected WebDriver element for screenshot")?
+        .screenshot_as_png()
+        .await?;
     let (width, height) = png_size(&shot).ok_or("the far screenshot is not a PNG")?;
     assert!(
         width > 0 && height > 0 && width < page_width && height < page_height,

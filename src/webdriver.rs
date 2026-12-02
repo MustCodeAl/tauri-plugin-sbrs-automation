@@ -5,8 +5,9 @@
 //! into a WebDriver response. Only part of WebDriver is served; anything else
 //! answers `unknown command` or `unsupported operation`.
 
-use std::sync::Mutex;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -73,9 +74,9 @@ pub struct ViewportRect {
     pub x: f64,
     /// The top edge.
     pub y: f64,
-    /// The width.
+    /// Width of the rectangle in CSS pixels.
     pub width: f64,
-    /// The height.
+    /// Height of the rectangle in CSS pixels.
     pub height: f64,
 }
 
@@ -117,12 +118,45 @@ pub struct WindowRect {
 }
 
 /// A WebDriver error: its code (such as `no such element`) and a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct WebDriverError {
     /// The W3C error code.
     pub error: String,
     /// What went wrong.
     pub message: String,
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+impl PartialEq for WebDriverError {
+    fn eq(&self, other: &Self) -> bool {
+        self.error == other.error && self.message == other.message
+    }
+}
+
+impl Eq for WebDriverError {}
+
+impl fmt::Debug for WebDriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebDriverError")
+            .field("error", &self.error)
+            .field("message", &self.message)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl fmt::Display for WebDriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.error, self.message)
+    }
+}
+
+impl std::error::Error for WebDriverError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
 }
 
 impl WebDriverError {
@@ -131,6 +165,21 @@ impl WebDriverError {
         Self {
             error: error.to_owned(),
             message: message.into(),
+            source: None,
+        }
+    }
+
+    /// An error with the W3C code `error`, a `context` description, and its underlying `source`.
+    pub fn with_source(
+        error: &str,
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        let context = context.into();
+        Self {
+            error: error.to_owned(),
+            message: format!("{context}: {source}"),
+            source: Some(Arc::new(source)),
         }
     }
 
@@ -293,7 +342,7 @@ impl<B: Bridge> Driver<B> {
             json!({})
         } else {
             serde_json::from_slice(body).map_err(|error| {
-                WebDriverError::new("invalid argument", format!("the body is not JSON: {error}"))
+                WebDriverError::with_source("invalid argument", "the body is not JSON", error)
             })?
         };
         match (method, segments.as_slice()) {
@@ -427,11 +476,11 @@ impl<B: Bridge> Driver<B> {
             ("POST", ["window", "maximize"]) => self.window(WindowCommand::Maximize),
             ("POST", ["window", "minimize"]) => self.window(WindowCommand::Minimize),
             ("POST", ["window", "fullscreen"]) => self.window(WindowCommand::Fullscreen),
-            ("POST", ["element"]) => self.find(None, body, false),
-            ("POST", ["elements"]) => self.find(None, body, true),
+            ("POST", ["element"]) => self.find(None, body, FindScope::One),
+            ("POST", ["elements"]) => self.find(None, body, FindScope::All),
             ("GET", ["element", "active"]) => self.call("active", json!({})),
-            ("POST", ["element", id, "element"]) => self.find(Some(id), body, false),
-            ("POST", ["element", id, "elements"]) => self.find(Some(id), body, true),
+            ("POST", ["element", id, "element"]) => self.find(Some(id), body, FindScope::One),
+            ("POST", ["element", id, "elements"]) => self.find(Some(id), body, FindScope::All),
             ("POST", ["element", id, op @ ("click" | "clear")]) => {
                 self.call(op, json!({ "id": id }))
             }
@@ -523,10 +572,7 @@ impl<B: Bridge> Driver<B> {
 
     /// Runs a script for as long as the session's script timeout allows.
     fn script(&self, args: Value) -> Result<Value, WebDriverError> {
-        let limit = self
-            .timeouts()
-            .script
-            .map_or(Duration::MAX, Duration::from_millis);
+        let limit = self.timeouts().script_limit();
         self.bridge.call("script", args, limit).map_err(|error| {
             if error.error == "timeout" {
                 WebDriverError::new("script timeout", error.message)
@@ -538,7 +584,13 @@ impl<B: Bridge> Driver<B> {
 
     /// Finds elements, looking again until something matches or the
     /// session's implicit wait is over.
-    fn find(&self, root: Option<&str>, body: &Value, all: bool) -> Result<Value, WebDriverError> {
+    fn find(
+        &self,
+        root: Option<&str>,
+        body: &Value,
+        scope: FindScope,
+    ) -> Result<Value, WebDriverError> {
+        let all = scope == FindScope::All;
         let args = json!({ "using": text(body, "using")?, "value": text(body, "value")?, "root": root, "all": all });
         let started = Instant::now();
         let wait = Duration::from_millis(self.timeouts().implicit);
@@ -645,6 +697,13 @@ fn viewport_rect(value: &Value) -> Result<ViewportRect, WebDriverError> {
     })
 }
 
+/// Whether a lookup returns only the first matching element or all matches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindScope {
+    One,
+    All,
+}
+
 /// A session's timeouts in milliseconds (the W3C `timeouts` object).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Timeouts {
@@ -667,6 +726,10 @@ impl Default for Timeouts {
 }
 
 impl Timeouts {
+    fn script_limit(self) -> Duration {
+        self.script.map_or(Duration::MAX, Duration::from_millis)
+    }
+
     fn page_load(self) -> Duration {
         Duration::from_millis(self.page_load)
     }

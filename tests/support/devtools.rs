@@ -57,7 +57,9 @@ fn spawn(
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             read_head(&mut stream);
-            let _ = stream.write_all(reply(port).as_bytes());
+            if let Err(error) = stream.write_all(reply(port).as_bytes()) {
+                eprintln!("mock devtools server write failed: {error}");
+            }
             if keep_open {
                 held.push(stream);
             }

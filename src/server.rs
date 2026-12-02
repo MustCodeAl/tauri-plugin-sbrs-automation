@@ -52,8 +52,7 @@ pub fn spawn<B: Bridge + 'static>(
     addr: SocketAddr,
     driver: Driver<B>,
 ) -> std::io::Result<SocketAddr> {
-    let server =
-        tiny_http::Server::http(addr).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let server = tiny_http::Server::http(addr).map_err(std::io::Error::other)?;
     let local = server.server_addr().to_ip().unwrap_or(addr);
     thread::Builder::new()
         .name("sbrs-automation".to_owned())
