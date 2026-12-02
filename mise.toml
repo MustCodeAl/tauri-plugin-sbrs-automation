@@ -1,0 +1,44 @@
+# Repeatable checks: `mise tasks ls`, then `mise run <task>`. `mise run gate` runs what CI checks
+# (.gitlab-ci.yml), one cargo command at a time (an 8 GB machine); run it on the exact commit of a
+# release branch before its pull request.
+
+[tasks.fmt]
+description = "Formatting check"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Clippy with every feature (-D warnings)"
+env = { CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0" }
+run = "cargo clippy --all-targets --all-features -- -D warnings"
+
+[tasks.test]
+description = "Tests with every feature"
+env = { CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0" }
+run = "cargo test --all-features --no-fail-fast"
+
+[tasks.check-ts]
+description = "The guest-js bindings type-check (tsc --noEmit through Bun)"
+run = ["bun install --frozen-lockfile", "bun run check"]
+
+[tasks.doc]
+description = "Rustdoc with warnings as errors (not part of CI yet)"
+env = { CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --no-deps --all-features"
+
+[tasks.deny]
+description = "Dependency policy (licenses, bans, advisories, sources)"
+run = "cargo deny --all-features check"
+
+[tasks.audit]
+description = "RustSec advisories"
+run = "cargo audit"
+
+[tasks.gate]
+description = "fmt, lint, test, check-ts and deny, one after the other"
+run = [
+  { task = "fmt" },
+  { task = "lint" },
+  { task = "test" },
+  { task = "check-ts" },
+  { task = "deny" },
+]
