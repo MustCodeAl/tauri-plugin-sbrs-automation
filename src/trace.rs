@@ -67,9 +67,13 @@ mod appkit {
         {
             return "the main thread cannot be reached".to_owned();
         }
-        answer
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| "the main thread did not answer".to_owned())
+        match answer.recv_timeout(Duration::from_secs(5)) {
+            Ok(description) => description,
+            Err(mpsc::RecvTimeoutError::Timeout) => "the main thread did not answer".to_owned(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                "the main thread disconnected before answering".to_owned()
+            }
+        }
     }
 
     fn rect(rect: CGRect) -> String {

@@ -4,11 +4,10 @@ use std::fmt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use seleniumbase_rs::{BrowserConfig, SeleniumBaseError};
 use seleniumbase_rs_stealth::identity::{Fingerprint, OsType};
 
 use crate::models::{
-    Engine, Folder, Profile, RandomizeRequest, Randomized, SessionInfo, StorageStatus, Tag,
+    Folder, Profile, RandomizeRequest, Randomized, SessionInfo, StorageStatus, Tag,
 };
 use crate::session::Session;
 use crate::storage::{Opened, ProfileStorage, StorageError, StorageState, ensure_default_folder};
@@ -192,7 +191,7 @@ impl AppState {
         Ok(true)
     }
 
-    /// Adds a tag.
+    /// Persists a new tag to the vault (when open) and adds it to in-memory state.
     pub async fn add_tag(&self, tag: Tag) -> Result<(), PersistError> {
         let storage = self.writer()?;
         let mut tags = self.tags.lock().await;
@@ -231,7 +230,7 @@ impl AppState {
         Ok(true)
     }
 
-    /// Adds a folder.
+    /// Persists a new folder to the vault (when open) and adds it to in-memory state.
     pub async fn add_folder(&self, folder: Folder) -> Result<(), PersistError> {
         let storage = self.writer()?;
         let mut folders = self.folders.lock().await;
@@ -298,105 +297,6 @@ fn random_seed() -> Result<u64, PersistError> {
 /// system's cryptographically secure generator.
 fn generate_api_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-}
-
-/// The two sample profiles a new install starts with.
-pub(crate) fn default_profiles() -> Vec<Profile> {
-    vec![
-        Profile {
-            id: "profile-a".into(),
-            name: "Container A (NYC)".into(),
-            container_url: "http://localhost:4444".into(),
-            engine: Engine::WebDriver,
-            browser: seleniumbase_rs::Browser::Chrome,
-            mode: seleniumbase_rs::DriverMode::WebDriver,
-            user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
-            proxy: None,
-            locale: Some("en-US".into()),
-            latitude: Some(40.7128),
-            longitude: Some(-74.0060),
-            accuracy: Some(100.0),
-            headless: false,
-            tags: vec![],
-            folder_id: "default".into(),
-            cookies: vec![],
-            external_profile: None,
-            fingerprint: None,
-            user_data_dir: None,
-            referrer_rules: vec![],
-        },
-        Profile {
-            id: "profile-b".into(),
-            name: "Container B (London)".into(),
-            container_url: "http://localhost:4445".into(),
-            engine: Engine::WebDriver,
-            browser: seleniumbase_rs::Browser::Chrome,
-            mode: seleniumbase_rs::DriverMode::WebDriver,
-            user_agent: Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
-            proxy: None,
-            locale: Some("en-GB".into()),
-            latitude: Some(51.5074),
-            longitude: Some(-0.1278),
-            accuracy: Some(100.0),
-            headless: false,
-            tags: vec![],
-            folder_id: "default".into(),
-            cookies: vec![],
-            external_profile: None,
-            fingerprint: None,
-            user_data_dir: None,
-            referrer_rules: vec![],
-        },
-    ]
-}
-
-/// The browser configuration a launch of `profile` uses.
-///
-/// An imported profile supplies the base configuration. Otherwise the profile's
-/// own browser, address, proxy and locale do, and no driver is started here. A
-/// fingerprint on the profile replaces an imported one.
-///
-/// # Errors
-///
-/// [`SeleniumBaseError`] when the configuration is refused.
-pub fn build_config(profile: &Profile) -> Result<BrowserConfig, SeleniumBaseError> {
-    let builder = if let Some(params) = profile.external_profile.as_ref() {
-        params
-            .to_browser_config(&profile.container_url)
-            .into_builder()
-    } else {
-        let mut builder = BrowserConfig::builder()
-            .webdriver_url(profile.container_url.clone())
-            .browser(profile.browser)
-            .headless(profile.headless)
-            .mode(profile.mode);
-        if let Some(user_agent) = &profile.user_agent {
-            builder = builder.user_agent(user_agent.as_str());
-        }
-        if let Some(proxy) = &profile.proxy {
-            builder = builder.proxy(proxy.as_str());
-        }
-        if let Some(locale) = &profile.locale {
-            builder = builder.locale(locale.as_str());
-        }
-        builder
-    };
-    let mut config = builder.build()?;
-    if profile.external_profile.is_none() {
-        config.session.auto_start_driver = false;
-    }
-    Ok(config)
-}
-
-/// The effective fingerprint a launch or app window of `profile` uses: the
-/// profile's own fingerprint, else the one converted from an imported profile.
-pub fn resolve_fingerprint(profile: &Profile) -> Option<Fingerprint> {
-    profile.fingerprint.clone().or_else(|| {
-        profile
-            .external_profile
-            .as_ref()
-            .map(seleniumbase_rs_stealth::identity::profile_payloads::ProfileParams::to_fingerprint)
-    })
 }
 
 pub fn next_api_port() -> u16 {

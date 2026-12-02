@@ -9,6 +9,7 @@
 //! [`Session`] is the one type the commands and the REST API hold, so they do
 //! not care which engine is behind a session.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ use seleniumbase_rs::{BaseCase, BrowserConfig};
 use seleniumbase_rs_stealth::client::{PageFingerprintExt, StealthPlan};
 
 use crate::models::{BrowserCookie, Engine, Profile, ReferrerRule};
-use crate::store::{build_config, resolve_fingerprint};
+use crate::models::{build_config, resolve_fingerprint};
 
 /// Where screenshots go, relative to the working directory.
 const LOGS_DIR: &str = "latest_logs";
@@ -55,22 +56,115 @@ impl Stage {
 /// A session that could not be started, and where it went wrong.
 #[derive(Debug)]
 pub struct LaunchError {
-    pub stage: Stage,
+    stage: Stage,
     pub message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
-impl std::fmt::Display for LaunchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for LaunchError {}
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
 
-fn at(stage: Stage, message: impl Into<String>) -> LaunchError {
-    LaunchError {
-        stage,
-        message: message.into(),
+impl LaunchError {
+    /// Which launch step failed.
+    #[cfg(test)]
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    /// The REST API error code for the failing launch stage.
+    pub fn code(&self) -> &'static str {
+        self.stage.code()
+    }
+
+    /// Creates a launch failure with no underlying error value.
+    #[cfg(test)]
+    pub fn new(stage: Stage, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    fn with_source(
+        stage: Stage,
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        let context = context.into();
+        let message = format!("{context}: {source}");
+        Self {
+            stage,
+            message,
+            source: Some(Box::new(source)),
+        }
+    }
+
+    fn from_source(stage: Stage, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self {
+            stage,
+            message: source.to_string(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+/// Why an action on a running [`Session`] failed.
+#[derive(Debug)]
+pub struct SessionError {
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl From<seleniumbase_rs::SeleniumBaseError> for SessionError {
+    fn from(error: seleniumbase_rs::SeleniumBaseError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl SessionError {
+    fn with_source(
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        let context = context.into();
+        let message = format!("{context}: {source}");
+        Self {
+            message,
+            source: Some(Box::new(source)),
+        }
+    }
+
+    fn from_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self {
+            message: source.to_string(),
+            source: Some(Box::new(source)),
+        }
     }
 }
 
@@ -107,20 +201,17 @@ impl Session {
     }
 
     /// Navigates to `url`.
-    pub async fn open(&mut self, url: &str) -> Result<(), String> {
+    pub async fn open(&mut self, url: &str) -> Result<(), SessionError> {
         match self {
-            Self::WebDriver(sb) => sb.open(url).await.map_err(|e| e.to_string()),
+            Self::WebDriver(sb) => Ok(sb.open(url).await?),
             Self::PureCdp(session) => session.open(url).await,
         }
     }
 
     /// Saves a screenshot under `latest_logs` and returns its path.
-    pub async fn screenshot(&mut self) -> Result<PathBuf, String> {
+    pub async fn screenshot(&mut self) -> Result<PathBuf, SessionError> {
         match self {
-            Self::WebDriver(sb) => sb
-                .save_screenshot_to_logs()
-                .await
-                .map_err(|e| e.to_string()),
+            Self::WebDriver(sb) => Ok(sb.save_screenshot_to_logs().await?),
             Self::PureCdp(session) => session.screenshot_into(Path::new(LOGS_DIR)).await,
         }
     }
@@ -131,17 +222,17 @@ impl Session {
         latitude: f64,
         longitude: f64,
         accuracy: f64,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionError> {
         match self {
-            Self::WebDriver(sb) => set_webdriver_geolocation(sb, latitude, longitude, accuracy)
-                .await
-                .map_err(|e| e.to_string()),
+            Self::WebDriver(sb) => {
+                Ok(set_webdriver_geolocation(sb, latitude, longitude, accuracy).await?)
+            }
             Self::PureCdp(session) => session.set_geolocation(latitude, longitude, accuracy).await,
         }
     }
 
     /// Sets cookies in the session's browser.
-    pub async fn set_cookies(&mut self, cookies: &[BrowserCookie]) -> Result<(), String> {
+    pub async fn set_cookies(&mut self, cookies: &[BrowserCookie]) -> Result<(), SessionError> {
         match self {
             Self::WebDriver(sb) => set_webdriver_cookies(sb, cookies).await,
             Self::PureCdp(session) => session.set_cookies(cookies).await,
@@ -152,21 +243,17 @@ impl Session {
     ///
     /// A WebDriver session runs `script` as the body of a function, so it
     /// needs `return`. A Pure CDP session evaluates it as an expression.
-    pub async fn execute_script(&mut self, script: &str) -> Result<String, String> {
+    pub async fn execute_script(&mut self, script: &str) -> Result<String, SessionError> {
         match self {
-            Self::WebDriver(sb) => sb
-                .execute_script(script)
-                .await
-                .map(|value| value.to_string())
-                .map_err(|e| e.to_string()),
+            Self::WebDriver(sb) => Ok(sb.execute_script(script).await?.to_string()),
             Self::PureCdp(session) => session.execute_script(script).await,
         }
     }
 
     /// Ends the session and closes its browser.
-    pub async fn quit(&mut self) -> Result<(), String> {
+    pub async fn quit(&mut self) -> Result<(), SessionError> {
         match self {
-            Self::WebDriver(sb) => sb.quit().await.map_err(|e| e.to_string()),
+            Self::WebDriver(sb) => Ok(sb.quit().await?),
             Self::PureCdp(session) => session.quit().await,
         }
     }
@@ -180,15 +267,21 @@ async fn launch_webdriver(
     profile: &Profile,
     start_url: Option<&str>,
 ) -> Result<Session, LaunchError> {
-    let mut sb =
-        BaseCase::new(build_config(profile).map_err(|error| at(Stage::Launch, error.to_string()))?)
-            .await
-            .map_err(|e| at(Stage::Launch, e.to_string()))?;
+    let config =
+        build_config(profile).map_err(|error| LaunchError::from_source(Stage::Launch, error))?;
+    let mut sb = BaseCase::new(config)
+        .await
+        .map_err(|e| LaunchError::from_source(Stage::Launch, e))?;
     match prepare_webdriver(&mut sb, profile, start_url).await {
         Ok(()) => Ok(Session::WebDriver(Box::new(sb))),
         Err(error) => {
             // The session exists on the server by now; do not leave it there.
-            let _ = sb.quit().await;
+            if let Err(quit_error) = sb.quit().await {
+                tracing::warn!(
+                    error = %quit_error,
+                    "failed to quit WebDriver session after launch error"
+                );
+            }
             Err(error)
         }
     }
@@ -201,34 +294,42 @@ async fn prepare_webdriver(
 ) -> Result<(), LaunchError> {
     apply_webdriver_overrides(sb, profile)
         .await
-        .map_err(|message| at(Stage::Overrides, message))?;
+        .map_err(|error| LaunchError::from_source(Stage::Overrides, error))?;
     if !profile.cookies.is_empty() {
         set_webdriver_cookies(sb, &profile.cookies)
             .await
-            .map_err(|message| at(Stage::Cookies, message))?;
+            .map_err(|error| LaunchError::from_source(Stage::Cookies, error))?;
     }
     if let Some(url) = start_url {
         sb.open(url)
             .await
-            .map_err(|e| at(Stage::Open, e.to_string()))?;
+            .map_err(|e| LaunchError::from_source(Stage::Open, e))?;
     }
     Ok(())
 }
 
-async fn apply_webdriver_overrides(sb: &mut BaseCase, profile: &Profile) -> Result<(), String> {
+async fn apply_webdriver_overrides(
+    sb: &mut BaseCase,
+    profile: &Profile,
+) -> Result<(), SessionError> {
     if let Some(fingerprint) = resolve_fingerprint(profile) {
         let plan = StealthPlan::new(&fingerprint);
         for (method, params) in plan.commands() {
             sb.execute_cdp_with_params(method, params.clone())
                 .await
-                .map_err(|e| format!("Failed to apply fingerprint command {method}: {e}"))?;
+                .map_err(|e| {
+                    SessionError::with_source(
+                        format!("Failed to apply fingerprint command {method}"),
+                        e,
+                    )
+                })?;
         }
     }
 
     if let Some((latitude, longitude, accuracy)) = geolocation(profile) {
         set_webdriver_geolocation(sb, latitude, longitude, accuracy)
             .await
-            .map_err(|e| format!("Failed to set geolocation: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to set geolocation", e))?;
     }
 
     if let Some(screen) = profile
@@ -238,7 +339,7 @@ async fn apply_webdriver_overrides(sb: &mut BaseCase, profile: &Profile) -> Resu
     {
         sb.set_window_size(screen.width, screen.height)
             .await
-            .map_err(|e| format!("Failed to set screen size: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to set screen size", e))?;
     }
 
     Ok(())
@@ -260,12 +361,14 @@ async fn set_webdriver_geolocation(
         .map(|_| ())
 }
 
-async fn set_webdriver_cookies(sb: &mut BaseCase, cookies: &[BrowserCookie]) -> Result<(), String> {
+async fn set_webdriver_cookies(
+    sb: &mut BaseCase,
+    cookies: &[BrowserCookie],
+) -> Result<(), SessionError> {
     let cdp_cookies: Vec<Value> = cookies.iter().map(cookie_params).collect();
     sb.execute_cdp_with_params("Network.setCookies", json!({ "cookies": cdp_cookies }))
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .await?;
+    Ok(())
 }
 
 /// A cookie as `Network.setCookies` takes it. Absent values are left out
@@ -321,16 +424,22 @@ pub struct PureCdpSession {
 
 impl PureCdpSession {
     async fn launch(profile: &Profile, start_url: Option<&str>) -> Result<Self, LaunchError> {
-        let config = build_config(profile).map_err(|error| at(Stage::Launch, error.to_string()))?;
-        let options =
-            launch_options(profile, &config).map_err(|message| at(Stage::Launch, message))?;
+        let config = build_config(profile)
+            .map_err(|error| LaunchError::from_source(Stage::Launch, error))?;
+        let options = launch_options(profile, &config)
+            .map_err(|error| LaunchError::from_source(Stage::Launch, error))?;
         let browser = CdpBrowser::launch(options)
             .await
-            .map_err(|e| at(Stage::Launch, e.to_string()))?;
+            .map_err(|e| LaunchError::from_source(Stage::Launch, e))?;
         match Self::start(browser.clone(), profile, &config, start_url).await {
             Ok(session) => Ok(session),
             Err(error) => {
-                let _ = browser.close().await;
+                if let Err(close_error) = browser.close().await {
+                    tracing::warn!(
+                        error = %close_error,
+                        "failed to close CDP browser after launch error"
+                    );
+                }
                 Err(error)
             }
         }
@@ -348,11 +457,11 @@ impl PureCdpSession {
         start_url: Option<&str>,
     ) -> Result<Self, LaunchError> {
         let options = context_options(config.browser.proxy.server.as_deref())
-            .map_err(|message| at(Stage::Launch, message))?;
+            .map_err(|error| LaunchError::from_source(Stage::Launch, error))?;
         let context = browser
             .new_context_with(options)
             .await
-            .map_err(|e| at(Stage::Launch, e.to_string()))?;
+            .map_err(|e| LaunchError::from_source(Stage::Launch, e))?;
         match prepare(&browser, &context, profile, config, start_url).await {
             Ok((page, interception)) => Ok(Self {
                 browser,
@@ -361,7 +470,12 @@ impl PureCdpSession {
                 _interception: interception,
             }),
             Err(error) => {
-                let _ = context.dispose().await;
+                if let Err(dispose_error) = context.dispose().await {
+                    tracing::warn!(
+                        error = %dispose_error,
+                        "failed to dispose browser context after launch error"
+                    );
+                }
                 Err(error)
             }
         }
@@ -374,22 +488,23 @@ impl PureCdpSession {
         )
     }
 
-    async fn open(&self, url: &str) -> Result<(), String> {
-        self.page.goto(url).await.map_err(|e| e.to_string())
+    async fn open(&self, url: &str) -> Result<(), SessionError> {
+        self.page.goto(url).await?;
+        Ok(())
     }
 
-    async fn screenshot_into(&self, dir: &Path) -> Result<PathBuf, String> {
-        let png = self.page.screenshot().await.map_err(|e| e.to_string())?;
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    async fn screenshot_into(&self, dir: &Path) -> Result<PathBuf, SessionError> {
+        let png = self.page.screenshot().await?;
+        tokio::fs::create_dir_all(dir).await.map_err(|e| {
+            SessionError::with_source(format!("cannot create {}", dir.display()), e)
+        })?;
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis());
         let path = dir.join(format!("screenshot_{millis}.png"));
-        tokio::fs::write(&path, png)
-            .await
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        tokio::fs::write(&path, png).await.map_err(|e| {
+            SessionError::with_source(format!("cannot write {}", path.display()), e)
+        })?;
         Ok(path)
     }
 
@@ -398,34 +513,29 @@ impl PureCdpSession {
         latitude: f64,
         longitude: f64,
         accuracy: f64,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionError> {
         // The profile may not have had a location when it launched.
-        grant_geolocation(&self.browser, &self.context)
-            .await
-            .map_err(|e| e.to_string())?;
+        grant_geolocation(&self.browser, &self.context).await?;
         self.page
             .emulation()
             .geolocation(latitude, longitude, accuracy)
-            .await
-            .map_err(|e| e.to_string())
+            .await?;
+        Ok(())
     }
 
-    async fn set_cookies(&self, cookies: &[BrowserCookie]) -> Result<(), String> {
+    async fn set_cookies(&self, cookies: &[BrowserCookie]) -> Result<(), SessionError> {
         set_page_cookies(&self.page, cookies).await
     }
 
-    async fn execute_script(&self, script: &str) -> Result<String, String> {
-        self.page
-            .evaluate(script)
-            .await
-            .map(|value| value.to_string())
-            .map_err(|e| e.to_string())
+    async fn execute_script(&self, script: &str) -> Result<String, SessionError> {
+        Ok(self.page.evaluate(script).await?.to_string())
     }
 
-    async fn quit(&self) -> Result<(), String> {
+    async fn quit(&self) -> Result<(), SessionError> {
         let disposed = self.context.dispose().await;
         let closed = self.browser.close().await;
-        disposed.and(closed).map_err(|e| e.to_string())
+        disposed.and(closed)?;
+        Ok(())
     }
 }
 
@@ -433,7 +543,10 @@ impl PureCdpSession {
 ///
 /// The proxy is not set here. It goes to the profile's browser context
 /// instead, so its password is answered for that context's tabs only.
-fn launch_options(profile: &Profile, config: &BrowserConfig) -> Result<LaunchOptions, String> {
+fn launch_options(
+    profile: &Profile,
+    config: &BrowserConfig,
+) -> Result<LaunchOptions, SessionError> {
     let mut builder = LaunchOptions::builder().headless(config.browser.headless);
     if let Some(dir) = &profile.user_data_dir {
         builder = builder.user_data_dir(dir);
@@ -450,14 +563,14 @@ fn launch_options(profile: &Profile, config: &BrowserConfig) -> Result<LaunchOpt
     {
         builder = builder.window_size(width, height);
     }
-    builder.build().map_err(|e| e.to_string())
+    Ok(builder.build()?)
 }
 
 /// Options for the profile's browser context: its proxy, if it has one.
-fn context_options(proxy: Option<&str>) -> Result<ContextOptions, String> {
+fn context_options(proxy: Option<&str>) -> Result<ContextOptions, SessionError> {
     let options = ContextOptions::new();
     match proxy.map(str::trim).filter(|spec| !spec.is_empty()) {
-        Some(spec) => Ok(options.proxy(Proxy::parse(spec).map_err(|e| e.to_string())?)),
+        Some(spec) => Ok(options.proxy(Proxy::parse(spec)?)),
         None => Ok(options),
     }
 }
@@ -490,10 +603,10 @@ async fn prepare(
     let page = context
         .new_page()
         .await
-        .map_err(|e| at(Stage::Launch, e.to_string()))?;
+        .map_err(|e| LaunchError::from_source(Stage::Launch, e))?;
     apply_identity(browser, context, &page, profile, config)
         .await
-        .map_err(|message| at(Stage::Overrides, message))?;
+        .map_err(|error| LaunchError::from_source(Stage::Overrides, error))?;
     let interception = if profile.referrer_rules.is_empty() {
         None
     } else {
@@ -501,22 +614,19 @@ async fn prepare(
             page.intercept(compile_referrer_rules(&profile.referrer_rules))
                 .await
                 .map_err(|e| {
-                    at(
-                        Stage::Overrides,
-                        format!("Failed to apply referrer rules: {e}"),
-                    )
+                    LaunchError::with_source(Stage::Overrides, "Failed to apply referrer rules", e)
                 })?,
         )
     };
     if !profile.cookies.is_empty() {
         set_page_cookies(&page, &profile.cookies)
             .await
-            .map_err(|message| at(Stage::Cookies, message))?;
+            .map_err(|error| LaunchError::from_source(Stage::Cookies, error))?;
     }
     if let Some(url) = start_url.or(config.browser.url.as_deref()) {
         page.goto(url)
             .await
-            .map_err(|e| at(Stage::Open, e.to_string()))?;
+            .map_err(|e| LaunchError::from_source(Stage::Open, e))?;
     }
     Ok((page, interception))
 }
@@ -529,14 +639,14 @@ async fn apply_identity(
     page: &Page,
     profile: &Profile,
     config: &BrowserConfig,
-) -> Result<(), String> {
+) -> Result<(), SessionError> {
     let fingerprint = resolve_fingerprint(profile);
     if let Some(fingerprint) = fingerprint.as_ref() {
         // The script, the overrides and the permission grant for this tab's own
         // context, without the proxy login a header would hand to every site.
         page.apply_fingerprint(fingerprint)
             .await
-            .map_err(|e| format!("Failed to apply the fingerprint: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to apply the fingerprint", e))?;
     }
 
     // A second locale override on the same tab can be refused, so only set one
@@ -549,14 +659,14 @@ async fn apply_identity(
         page.emulation()
             .locale(locale)
             .await
-            .map_err(|e| format!("Failed to set the locale: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to set the locale", e))?;
         // The locale override changes `Intl`, but `navigator.language` and the
         // `Accept-Language` header follow the user agent override, so a page
         // would otherwise see two different languages.
         let user_agent = page
             .user_agent()
             .await
-            .map_err(|e| format!("Failed to read the user agent: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to read the user agent", e))?;
         page.execute(
             "Emulation.setUserAgentOverride",
             json!({
@@ -566,17 +676,17 @@ async fn apply_identity(
             }),
         )
         .await
-        .map_err(|e| format!("Failed to set the language: {e}"))?;
+        .map_err(|e| SessionError::with_source("Failed to set the language", e))?;
     }
 
     if let Some((latitude, longitude, accuracy)) = geolocation(profile) {
         grant_geolocation(browser, context)
             .await
-            .map_err(|e| format!("Failed to allow geolocation: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to allow geolocation", e))?;
         page.emulation()
             .geolocation(latitude, longitude, accuracy)
             .await
-            .map_err(|e| format!("Failed to set geolocation: {e}"))?;
+            .map_err(|e| SessionError::with_source("Failed to set geolocation", e))?;
     }
 
     if let Some(screen) = profile
@@ -594,7 +704,7 @@ async fn apply_identity(
             }),
         )
         .await
-        .map_err(|e| format!("Failed to set screen size: {e}"))?;
+        .map_err(|e| SessionError::with_source("Failed to set screen size", e))?;
     }
     Ok(())
 }
@@ -622,12 +732,10 @@ async fn grant_geolocation(
         .map(drop)
 }
 
-async fn set_page_cookies(page: &Page, cookies: &[BrowserCookie]) -> Result<(), String> {
+async fn set_page_cookies(page: &Page, cookies: &[BrowserCookie]) -> Result<(), SessionError> {
     let cookies: Vec<Cookie> = cookies.iter().map(to_cdp_cookie).collect();
-    page.cookies()
-        .set(&cookies)
-        .await
-        .map_err(|e| e.to_string())
+    page.cookies().set(&cookies).await?;
+    Ok(())
 }
 
 fn to_cdp_cookie(cookie: &BrowserCookie) -> Cookie {
@@ -697,7 +805,8 @@ mod tests {
         profile: &Profile,
         start_url: Option<&str>,
     ) -> Result<PureCdpSession, LaunchError> {
-        let config = build_config(profile).map_err(|error| at(Stage::Launch, error.to_string()))?;
+        let config = build_config(profile)
+            .map_err(|error| LaunchError::from_source(Stage::Launch, error))?;
         PureCdpSession::start(browser.clone(), profile, &config, start_url).await
     }
 
@@ -756,7 +865,7 @@ mod tests {
 
         let error = start(&browser, &profile, None).await.unwrap_err();
 
-        assert_eq!(error.stage, Stage::Launch);
+        assert_eq!(error.stage(), Stage::Launch);
         assert!(!error.message.contains(FAKE_PROXY_PASSWORD), "{error}");
         assert!(mock.calls_to("Target.createBrowserContext").is_empty());
     }
@@ -961,8 +1070,8 @@ mod tests {
 
         let error = start(&browser, &profile, None).await.unwrap_err();
 
-        assert_eq!(error.stage, Stage::Cookies);
-        assert_eq!(error.stage.code(), "COOKIE_FAILED");
+        assert_eq!(error.stage(), Stage::Cookies);
+        assert_eq!(error.code(), "COOKIE_FAILED");
         let disposed = mock.calls_to("Target.disposeBrowserContext");
         assert_eq!(disposed.len(), 1, "the context must not be left behind");
         assert_eq!(disposed[0].params["browserContextId"], "CTX1");
@@ -976,7 +1085,7 @@ mod tests {
 
         let error = start(&browser, &profile, None).await.unwrap_err();
 
-        assert_eq!(error.stage, Stage::Overrides);
+        assert_eq!(error.stage(), Stage::Overrides);
         assert!(error.message.contains("geolocation"), "{error}");
     }
 
@@ -989,7 +1098,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(error.stage, Stage::Launch);
+        assert_eq!(error.stage(), Stage::Launch);
         assert!(mock.calls_to("Target.disposeBrowserContext").is_empty());
     }
 
@@ -1006,7 +1115,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(error.stage, Stage::Open);
+        assert_eq!(error.stage(), Stage::Open);
     }
 
     #[tokio::test]

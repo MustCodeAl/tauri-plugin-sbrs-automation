@@ -17,6 +17,7 @@
 //! app.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -31,7 +32,7 @@ use tauri::{
 use tauri_plugin_sbrs_automation::stealth::StealthPlan;
 
 use crate::models::Profile;
-use crate::store::{build_config, resolve_fingerprint};
+use crate::models::{build_config, resolve_fingerprint};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tauri::Webview;
@@ -45,6 +46,61 @@ use tracing::{error, warn};
 
 use crate::models::{BrowserCookie, ReferrerRule};
 use crate::session::{compile_referrer_rules, cookie_params};
+
+/// Why opening or controlling a profile's app window failed.
+#[derive(Debug)]
+pub struct AppWindowError {
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl fmt::Display for AppWindowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AppWindowError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl From<SeleniumBaseError> for AppWindowError {
+    fn from(error: SeleniumBaseError) -> Self {
+        Self::from_source(error)
+    }
+}
+
+impl AppWindowError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    fn with_source(
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        let context = context.into();
+        let message = format!("{context}: {source}");
+        Self {
+            message,
+            source: Some(Box::new(source)),
+        }
+    }
+
+    fn from_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self {
+            message: source.to_string(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
 
 /// A proxy address a webview takes: `http`, `https` or `socks5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +139,7 @@ fn data_store_id(label: &str) -> [u8; 16] {
 
 /// Joins the window's CEF DevTools channel to the plugin's bridge. The
 /// observer only hands answers on, so it never blocks CEF's UI thread.
-fn connect<R>(window: &Webview<R>, login: Option<Proxy>) -> Result<DevToolsChannel, String>
+fn connect<R>(window: &Webview<R>, login: Option<Proxy>) -> Result<DevToolsChannel, AppWindowError>
 where
     R: Runtime,
     R::WebviewDispatcher: AsCefWebviewDispatcher,
@@ -112,7 +168,7 @@ where
             },
             DevToolsProtocol::Message(_) => {}
         })
-        .map_err(|e| format!("Could not reach the window's DevTools: {e}"))?;
+        .map_err(|e| AppWindowError::with_source("Could not reach the window's DevTools", e))?;
     Ok(channel)
 }
 
@@ -129,8 +185,12 @@ fn answer_fetch<R>(
     R: Runtime,
     R::WebviewDispatcher: AsCefWebviewDispatcher,
 {
-    let Ok(params) = serde_json::from_slice::<Value>(params) else {
-        return;
+    let params = match serde_json::from_slice::<Value>(params) {
+        Ok(params) => params,
+        Err(error) => {
+            warn!(method, error = %error, "ignoring Fetch event with invalid JSON parameters");
+            return;
+        }
     };
     let answer = {
         let mut answered = answered.lock().unwrap_or_else(PoisonError::into_inner);
@@ -140,12 +200,12 @@ fn answer_fetch<R>(
         return;
     };
     let sent = allocate_devtools_message_id()
-        .map_err(|e| e.to_string())
+        .map_err(AppWindowError::from_source)
         .and_then(|id| {
             let message = json!({ "id": id, "method": command, "params": params });
             window
                 .send_dev_tools_message(message.to_string().as_bytes())
-                .map_err(|e| e.to_string())
+                .map_err(AppWindowError::from_source)
         });
     if let Err(e) = sent {
         warn!(command, error = %e, "could not answer a paused request or a password prompt");
@@ -233,7 +293,6 @@ const BLANK: &str = "about:blank";
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// A window to open for a profile.
-#[derive(Debug)]
 pub struct ProfileWindow {
     /// The window's label: `profile-`, the profile's id and a number.
     pub label: String,
@@ -255,6 +314,21 @@ pub struct ProfileWindow {
     pub referrer_rules: Vec<ReferrerRule>,
 }
 
+impl fmt::Debug for ProfileWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileWindow")
+            .field("label", &self.label)
+            .field("title", &self.title)
+            .field("url", &self.url)
+            .field("plan", &self.plan)
+            .field("cookies_len", &self.cookies.len())
+            .field("proxy", &self.proxy)
+            .field("proxy_login", &self.proxy_login)
+            .field("referrer_rules", &self.referrer_rules)
+            .finish()
+    }
+}
+
 impl ProfileWindow {
     /// Plans a window for `profile` at `url` (`about:blank` when `None` or
     /// empty), with the fingerprint a launch of the profile would use: its
@@ -264,15 +338,15 @@ impl ProfileWindow {
     ///
     /// When the profile has no fingerprint, its id cannot be part of a window
     /// label, or `url` is not an `http` or `https` address.
-    pub fn plan(profile: &Profile, url: Option<&str>) -> Result<Self, String> {
+    pub fn plan(profile: &Profile, url: Option<&str>) -> Result<Self, AppWindowError> {
         let url = start_url(url)?;
         let label = window_label(&profile.id)?;
-        let config = build_config(profile).map_err(|error| error.to_string())?;
+        let config = build_config(profile)?;
         let fingerprint = resolve_fingerprint(profile).ok_or_else(|| {
-            format!(
+            AppWindowError::new(format!(
                 "\"{}\" has no fingerprint to open with: randomize it or set one first",
                 profile.name
-            )
+            ))
         })?;
         let (proxy, proxy_login) = proxy_url(config.browser.proxy.server.as_deref()).unzip();
         let proxy_login = proxy_login.flatten();
@@ -296,7 +370,7 @@ impl ProfileWindow {
     /// # Errors
     ///
     /// What Tauri reports when it cannot build the window.
-    pub fn open<R, M>(self, manager: &M) -> Result<(), String>
+    pub fn open<R, M>(self, manager: &M) -> Result<(), AppWindowError>
     where
         R: Runtime,
         R::WebviewDispatcher: AsCefWebviewDispatcher,
@@ -312,7 +386,7 @@ impl ProfileWindow {
             proxy_login,
             referrer_rules,
         } = self;
-        let failed = |e: tauri::Error| format!("Could not open the window: {e}");
+        let failed = |e: tauri::Error| AppWindowError::with_source("Could not open the window", e);
         let window = WindowBuilder::new(manager, &label)
             .title(title)
             .inner_size(WIDTH, HEIGHT)
@@ -494,10 +568,12 @@ pub async fn control(
     toolbar: &str,
     action: Option<PageAction>,
     typed: Option<&str>,
-) -> Result<(), String> {
-    let channel = windows
-        .for_toolbar(toolbar)
-        .ok_or_else(|| format!("{toolbar} is not the toolbar of an open profile window"))?;
+) -> Result<(), AppWindowError> {
+    let channel = windows.for_toolbar(toolbar).ok_or_else(|| {
+        AppWindowError::new(format!(
+            "{toolbar} is not the toolbar of an open profile window"
+        ))
+    })?;
     let browser = channel.browser();
     let sent = match (action, typed) {
         (_, Some(typed)) => {
@@ -524,7 +600,7 @@ pub async fn control(
         }
         (None, None) => return Ok(()),
     };
-    sent.map(drop).map_err(|e| e.to_string())
+    sent.map(drop).map_err(AppWindowError::from)
 }
 
 /// The id of the history entry one step back or forward of the current one,
@@ -541,47 +617,53 @@ fn history_step(history: &Value, step: PageAction) -> Option<i64> {
 
 /// What the address bar goes to: an `http` or `https` address, with
 /// `https://` added when none is typed.
-fn address(typed: &str) -> Result<Url, String> {
+fn address(typed: &str) -> Result<Url, AppWindowError> {
     let typed = typed.trim();
     if typed.is_empty() {
-        return Err("Type an address".into());
+        return Err(AppWindowError::new("Type an address"));
     }
     let full = if typed.contains("://") {
         typed.to_owned()
     } else {
         format!("https://{typed}")
     };
-    let url = Url::parse(&full).map_err(|e| format!("Not a web address: {typed} ({e})"))?;
+    let url = Url::parse(&full)
+        .map_err(|e| AppWindowError::with_source(format!("Not a web address: {typed}"), e))?;
     if matches!(url.scheme(), "http" | "https") {
         Ok(url)
     } else {
-        Err(format!("Only http and https pages open here, not {typed}"))
+        Err(AppWindowError::new(format!(
+            "Only http and https pages open here, not {typed}"
+        )))
     }
 }
 
 /// The page to open: an `http` or `https` address, or `about:blank`.
-fn start_url(url: Option<&str>) -> Result<Url, String> {
+fn start_url(url: Option<&str>) -> Result<Url, AppWindowError> {
     let text = url
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or(BLANK);
-    let parsed = Url::parse(text).map_err(|e| format!("Not a web address: {text} ({e})"))?;
+    let parsed = Url::parse(text)
+        .map_err(|e| AppWindowError::with_source(format!("Not a web address: {text}"), e))?;
     if parsed.as_str() == BLANK || matches!(parsed.scheme(), "http" | "https") {
         Ok(parsed)
     } else {
-        Err(format!(
+        Err(AppWindowError::new(format!(
             "Only http and https pages open in an app window, not {text}"
-        ))
+        )))
     }
 }
 
 /// A label no other window has. An id of anything but ASCII letters, digits,
 /// `-` and `_` is refused rather than changed, so two profiles can never
 /// share a label.
-fn window_label(id: &str) -> Result<String, String> {
+fn window_label(id: &str) -> Result<String, AppWindowError> {
     let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     if id.is_empty() || !id.chars().all(fits) {
-        return Err(format!("The profile id {id:?} cannot name a window"));
+        return Err(AppWindowError::new(format!(
+            "The profile id {id:?} cannot name a window"
+        )));
     }
     let number = OPENED.fetch_add(1, Ordering::Relaxed);
     Ok(format!("profile-{id}-{number}"))
@@ -590,7 +672,7 @@ fn window_label(id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::default_profiles;
+    use crate::models::default_profiles;
     use tauri_plugin_sbrs_automation::stealth::{Fingerprint, OsType};
 
     #[test]
@@ -768,7 +850,7 @@ mod tests {
     fn a_profile_without_a_fingerprint_is_refused() {
         let mut profile = masked();
         profile.fingerprint = None;
-        let error = ProfileWindow::plan(&profile, None).unwrap_err();
+        let error = ProfileWindow::plan(&profile, None).unwrap_err().to_string();
         assert!(error.contains("no fingerprint"), "{error}");
     }
 

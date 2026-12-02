@@ -49,7 +49,7 @@ pub fn take<R: Runtime>(
                 let _ = sender.send(Err(error));
             }
         })
-        .map_err(|error| failed(format!("cannot reach the main thread: {error}")))?;
+        .map_err(|error| failed_with("cannot reach the main thread", error))?;
     let png = answer.recv_timeout(SNAPSHOT_TIMEOUT).map_err(|_| {
         WebDriverError::new("timeout", "the web view did not draw a snapshot in time")
     })??;
@@ -66,7 +66,7 @@ fn start<R: Runtime>(
     let main_thread = MainThreadMarker::new().ok_or_else(|| failed("not on the main thread"))?;
     let content = window
         .ns_view()
-        .map_err(|error| failed(format!("the window has no content view: {error}")))?;
+        .map_err(|error| failed_with("the window has no content view", error))?;
     // SAFETY: Tauri returns the window's content view, an `NSView` the window
     // keeps alive while it is open, and this runs on the main thread, where
     // AppKit views may be used.
@@ -139,6 +139,13 @@ fn encode(image: &NSImage) -> Png {
 
 fn failed(message: impl Into<String>) -> WebDriverError {
     WebDriverError::new("unable to capture screen", message)
+}
+
+fn failed_with(
+    context: &str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> WebDriverError {
+    WebDriverError::with_source("unable to capture screen", context, source)
 }
 
 #[cfg(test)]

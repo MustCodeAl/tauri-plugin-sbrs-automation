@@ -3,7 +3,8 @@ use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use seleniumbase_rs::{Browser, DriverMode};
+use seleniumbase_rs::{Browser, BrowserConfig, DriverMode, SeleniumBaseError};
+use seleniumbase_rs_stealth::identity::Fingerprint;
 use seleniumbase_rs_stealth::identity::profile_payloads::ProfileParams;
 
 /// Common API status wrapper.
@@ -82,10 +83,6 @@ impl Engine {
     }
 }
 
-/// A saved browser profile: one isolated browser identity.
-///
-/// `Debug` hides everything that can hold a secret (proxy credentials,
-/// cookies and the external or fingerprint payloads), so a profile is safe to
 /// A `{ url_match, replace_with, policy }` referrer override rule saved with a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferrerRule {
@@ -96,6 +93,10 @@ pub struct ReferrerRule {
     pub policy: Option<String>,
 }
 
+/// A saved browser profile: one isolated browser identity.
+///
+/// `Debug` hides everything that can hold a secret (proxy credentials,
+/// cookies and the external or fingerprint payloads), so a profile is safe to
 /// log.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -349,7 +350,7 @@ pub struct StorageStatus {
     pub passphrase_source: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ProxyValidateRequest {
     #[serde(rename = "type")]
     pub proxy_type: String,
@@ -357,6 +358,18 @@ pub struct ProxyValidateRequest {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl fmt::Debug for ProxyValidateRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyValidateRequest")
+            .field("proxy_type", &self.proxy_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -368,7 +381,7 @@ pub struct ProxyValidateData {
     pub timezone: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[allow(dead_code)]
 pub struct CookieImportRequest {
     pub profile_id: String,
@@ -378,6 +391,17 @@ pub struct CookieImportRequest {
     pub import_advanced_cookies: bool,
     #[serde(default)]
     pub cookies: Vec<BrowserCookie>,
+}
+
+impl fmt::Debug for CookieImportRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CookieImportRequest")
+            .field("profile_id", &self.profile_id)
+            .field("folder_id", &self.folder_id)
+            .field("import_advanced_cookies", &self.import_advanced_cookies)
+            .field("cookies_len", &self.cookies.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -432,6 +456,105 @@ pub struct Folder {
 pub struct RunScriptRequest {
     pub profile_ids: Vec<String>,
     pub script: String,
+}
+
+/// The two sample profiles a new install starts with.
+pub(crate) fn default_profiles() -> Vec<Profile> {
+    vec![
+        Profile {
+            id: "profile-a".into(),
+            name: "Container A (NYC)".into(),
+            container_url: "http://localhost:4444".into(),
+            engine: Engine::WebDriver,
+            browser: Browser::Chrome,
+            mode: DriverMode::WebDriver,
+            user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
+            proxy: None,
+            locale: Some("en-US".into()),
+            latitude: Some(40.7128),
+            longitude: Some(-74.0060),
+            accuracy: Some(100.0),
+            headless: false,
+            tags: vec![],
+            folder_id: "default".into(),
+            cookies: vec![],
+            external_profile: None,
+            fingerprint: None,
+            user_data_dir: None,
+            referrer_rules: vec![],
+        },
+        Profile {
+            id: "profile-b".into(),
+            name: "Container B (London)".into(),
+            container_url: "http://localhost:4445".into(),
+            engine: Engine::WebDriver,
+            browser: Browser::Chrome,
+            mode: DriverMode::WebDriver,
+            user_agent: Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
+            proxy: None,
+            locale: Some("en-GB".into()),
+            latitude: Some(51.5074),
+            longitude: Some(-0.1278),
+            accuracy: Some(100.0),
+            headless: false,
+            tags: vec![],
+            folder_id: "default".into(),
+            cookies: vec![],
+            external_profile: None,
+            fingerprint: None,
+            user_data_dir: None,
+            referrer_rules: vec![],
+        },
+    ]
+}
+
+/// The browser configuration a launch of `profile` uses.
+///
+/// An imported profile supplies the base configuration. Otherwise the profile's
+/// own browser, address, proxy and locale do, and no driver is started here. A
+/// fingerprint on the profile replaces an imported one.
+///
+/// # Errors
+///
+/// [`SeleniumBaseError`] when the configuration is refused.
+pub fn build_config(profile: &Profile) -> Result<BrowserConfig, SeleniumBaseError> {
+    let builder = if let Some(params) = profile.external_profile.as_ref() {
+        params
+            .to_browser_config(&profile.container_url)
+            .into_builder()
+    } else {
+        let mut builder = BrowserConfig::builder()
+            .webdriver_url(profile.container_url.clone())
+            .browser(profile.browser)
+            .headless(profile.headless)
+            .mode(profile.mode);
+        if let Some(user_agent) = &profile.user_agent {
+            builder = builder.user_agent(user_agent.as_str());
+        }
+        if let Some(proxy) = &profile.proxy {
+            builder = builder.proxy(proxy.as_str());
+        }
+        if let Some(locale) = &profile.locale {
+            builder = builder.locale(locale.as_str());
+        }
+        builder
+    };
+    let mut config = builder.build()?;
+    if profile.external_profile.is_none() {
+        config.session.auto_start_driver = false;
+    }
+    Ok(config)
+}
+
+/// The effective fingerprint a launch or app window of `profile` uses: the
+/// profile's own fingerprint, else the one converted from an imported profile.
+pub fn resolve_fingerprint(profile: &Profile) -> Option<Fingerprint> {
+    profile.fingerprint.clone().or_else(|| {
+        profile
+            .external_profile
+            .as_ref()
+            .map(ProfileParams::to_fingerprint)
+    })
 }
 
 #[cfg(test)]

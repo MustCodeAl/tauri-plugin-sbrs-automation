@@ -1,5 +1,3 @@
-#![allow(clippy::result_large_err)]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,7 +9,7 @@ use actix_web::{
     App, HttpResponse, HttpServer, ResponseError, delete, get, http::StatusCode, http::header,
     post, web,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::info;
 use uuid::Uuid;
@@ -23,9 +21,47 @@ use crate::session::{LaunchError, Session};
 use crate::store::{AppState, PersistError, make_session_id};
 
 #[derive(Debug)]
-pub struct ApiErrorResponse {
+struct ApiErrorInner {
     status: StatusCode,
     body: ApiResponse<Value>,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+#[derive(Debug)]
+pub struct ApiErrorResponse {
+    inner: Box<ApiErrorInner>,
+}
+
+impl ApiErrorResponse {
+    fn new(status: StatusCode, error_code: &str, message: impl Into<String>) -> Self {
+        Self {
+            inner: Box::new(ApiErrorInner {
+                status,
+                body: ApiResponse::err(ApiStatus::err(error_code, message)),
+                source: None,
+            }),
+        }
+    }
+
+    fn with_source(
+        status: StatusCode,
+        error_code: &str,
+        context: &str,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        let message = if context.is_empty() {
+            source.to_string()
+        } else {
+            format!("{context}: {source}")
+        };
+        Self {
+            inner: Box::new(ApiErrorInner {
+                status,
+                body: ApiResponse::err(ApiStatus::err(error_code, message)),
+                source: Some(Box::new(source)),
+            }),
+        }
+    }
 }
 
 impl std::fmt::Display for ApiErrorResponse {
@@ -33,18 +69,27 @@ impl std::fmt::Display for ApiErrorResponse {
         write!(
             f,
             "{}",
-            serde_json::to_string(&self.body).unwrap_or_default()
+            serde_json::to_string(&self.inner.body).unwrap_or_default()
         )
+    }
+}
+
+impl std::error::Error for ApiErrorResponse {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.inner
+            .source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
     }
 }
 
 impl ResponseError for ApiErrorResponse {
     fn status_code(&self) -> StatusCode {
-        self.status
+        self.inner.status
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status).json(&self.body)
+        HttpResponse::build(self.inner.status).json(&self.inner.body)
     }
 }
 
@@ -58,14 +103,7 @@ impl From<PersistError> for ApiErrorResponse {
             }
             PersistError::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "STORAGE_FAILED"),
         };
-        Self {
-            status,
-            body: ApiResponse::err(ApiStatus {
-                error_code: code.to_owned(),
-                http_code: status.as_u16(),
-                message: error.to_string(),
-            }),
-        }
+        Self::with_source(status, code, "", error)
     }
 }
 
@@ -78,8 +116,11 @@ fn err(code: u16, msg: impl Into<String>) -> ApiResult {
         message: msg.into(),
     };
     Err(ApiErrorResponse {
-        status: StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-        body: ApiResponse::err(status),
+        inner: Box::new(ApiErrorInner {
+            status: StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            body: ApiResponse::err(status),
+            source: None,
+        }),
     })
 }
 
@@ -546,10 +587,7 @@ async fn profile_start(
 
 /// Reports a session that could not be started, naming the step that failed.
 fn launch_failed(error: LaunchError) -> ApiErrorResponse {
-    ApiErrorResponse {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        body: ApiResponse::err(ApiStatus::err(error.stage.code(), error.message)),
-    }
+    ApiErrorResponse::with_source(StatusCode::INTERNAL_SERVER_ERROR, error.code(), "", error)
 }
 
 /// The port of a WebDriver server's address, or Selenium's default.
@@ -578,13 +616,11 @@ async fn profile_stop(state: web::Data<Arc<AppState>>, path: web::Path<String>) 
     // not hold up every other session.
     let session = state.sessions.lock().await.remove(&session_id);
     state.session_info.lock().await.remove(&session_id);
-    let mut session = session.ok_or_else(|| ApiErrorResponse {
-        status: StatusCode::NOT_FOUND,
-        body: ApiResponse::err(ApiStatus::err("NOT_FOUND", "Session not found")),
+    let mut session = session.ok_or_else(|| {
+        ApiErrorResponse::new(StatusCode::NOT_FOUND, "NOT_FOUND", "Session not found")
     })?;
-    session.quit().await.map_err(|e| ApiErrorResponse {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        body: ApiResponse::err(ApiStatus::err("QUIT_FAILED", e)),
+    session.quit().await.map_err(|e| {
+        ApiErrorResponse::with_source(StatusCode::INTERNAL_SERVER_ERROR, "QUIT_FAILED", "", e)
     })?;
     info!(session_id = %session_id, "stopped profile via api");
     ok_msg(json!({ "stopped": true }), "Profile stopped")
@@ -627,7 +663,7 @@ async fn profile_randomize(
         RandomizeRequest::default()
     } else {
         serde_json::from_slice(&body)
-            .map_err(|e| bad_request(format!("Invalid randomize request: {e}")))?
+            .map_err(|e| bad_request_source("Invalid randomize request", e))?
     };
     match state.randomize_fingerprint(&id, request).await? {
         Some(randomized) => {
@@ -656,16 +692,10 @@ async fn profile_export(state: web::Data<Arc<AppState>>, path: web::Path<String>
 async fn profile_import(state: web::Data<Arc<AppState>>, payload: web::Json<Value>) -> ApiResult {
     let value = payload.into_inner();
     let mut profile = if value.get("container_url").is_some() || value.get("engine").is_some() {
-        serde_json::from_value::<Profile>(value).map_err(|e| ApiErrorResponse {
-            status: StatusCode::BAD_REQUEST,
-            body: ApiResponse::err(ApiStatus::err("BAD_REQUEST", e.to_string())),
-        })?
+        serde_json::from_value::<Profile>(value).map_err(|e| bad_request_source("", e))?
     } else if value.get("parameters").is_some() {
         let params: ProfileParams =
-            serde_json::from_value(value).map_err(|e| ApiErrorResponse {
-                status: StatusCode::BAD_REQUEST,
-                body: ApiResponse::err(ApiStatus::err("BAD_REQUEST", e.to_string())),
-            })?;
+            serde_json::from_value(value).map_err(|e| bad_request_source("", e))?;
         let geo = params.parameters.fingerprint.geolocation.as_ref();
         Profile {
             id: Uuid::new_v4().to_string(),
@@ -752,13 +782,14 @@ async fn cookie_import(
     if let Some(session_id) = session_id {
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&session_id) {
-            session
-                .set_cookies(&payload.cookies)
-                .await
-                .map_err(|e| ApiErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    body: ApiResponse::err(ApiStatus::err("COOKIE_FAILED", e)),
-                })?;
+            session.set_cookies(&payload.cookies).await.map_err(|e| {
+                ApiErrorResponse::with_source(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "COOKIE_FAILED",
+                    "",
+                    e,
+                )
+            })?;
         }
     }
 
@@ -785,24 +816,64 @@ async fn cookie_export(
 }
 
 fn bad_request(msg: impl Into<String>) -> ApiErrorResponse {
-    ApiErrorResponse {
-        status: StatusCode::BAD_REQUEST,
-        body: ApiResponse::err(ApiStatus::err("BAD_REQUEST", msg)),
-    }
+    ApiErrorResponse::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
 }
 
-fn internal_error(msg: impl Into<String>) -> ApiErrorResponse {
-    ApiErrorResponse {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        body: ApiResponse::err(ApiStatus::err("INTERNAL_ERROR", msg)),
-    }
+fn bad_request_source(
+    context: &str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> ApiErrorResponse {
+    ApiErrorResponse::with_source(StatusCode::BAD_REQUEST, "BAD_REQUEST", context, source)
 }
 
-fn bad_gateway(msg: impl Into<String>) -> ApiErrorResponse {
-    ApiErrorResponse {
-        status: StatusCode::BAD_GATEWAY,
-        body: ApiResponse::err(ApiStatus::err("BAD_GATEWAY", msg)),
-    }
+fn internal_source(source: impl std::error::Error + Send + Sync + 'static) -> ApiErrorResponse {
+    ApiErrorResponse::with_source(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "",
+        source,
+    )
+}
+
+fn bad_gateway_source(source: impl std::error::Error + Send + Sync + 'static) -> ApiErrorResponse {
+    ApiErrorResponse::with_source(StatusCode::BAD_GATEWAY, "BAD_GATEWAY", "", source)
+}
+
+#[derive(Default, Deserialize)]
+struct IpInfoResponse {
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    country: String,
+    #[serde(default)]
+    loc: Option<String>,
+    #[serde(default)]
+    timezone: String,
+}
+
+fn parse_coords(loc: Option<&str>) -> (f64, f64) {
+    let Some(loc) = loc else {
+        return (0.0, 0.0);
+    };
+    let Some((lat_raw, lon_raw)) = loc.split_once(',') else {
+        tracing::warn!(loc = %loc, "unexpected loc format from ipinfo");
+        return (0.0, 0.0);
+    };
+    let lat = match lat_raw.trim().parse::<f64>() {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(loc = %loc, error = %error, "invalid latitude from ipinfo");
+            0.0
+        }
+    };
+    let lon = match lon_raw.trim().parse::<f64>() {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(loc = %loc, error = %error, "invalid longitude from ipinfo");
+            0.0
+        }
+    };
+    (lat, lon)
 }
 
 #[post("/api/v1/proxy/validate")]
@@ -818,43 +889,31 @@ async fn proxy_validate(payload: web::Json<ProxyValidateRequest>) -> ApiResult {
     };
 
     let proxy =
-        reqwest::Proxy::all(&proxy_url).map_err(|e| bad_request(format!("Invalid proxy: {e}")))?;
+        reqwest::Proxy::all(&proxy_url).map_err(|e| bad_request_source("Invalid proxy", e))?;
 
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .map_err(|e| internal_error(e.to_string()))?;
+        .map_err(internal_source)?;
 
     let resp = client
         .get("https://ipinfo.io/json")
         .send()
         .await
-        .map_err(|e| bad_gateway(e.to_string()))?;
+        .map_err(bad_gateway_source)?;
 
-    let data: Value = resp.json().await.map_err(|e| bad_gateway(e.to_string()))?;
-
-    let loc = data.get("loc").and_then(|v| v.as_str()).unwrap_or("0,0");
-    let mut parts = loc.split(',');
-    let lat = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    let lon = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let data: IpInfoResponse = resp.json().await.map_err(bad_gateway_source)?;
+    let (lat, lon) = parse_coords(data.loc.as_deref());
 
     info!(host = %payload.host, port = %payload.port, "validated proxy");
     ok_msg(
         ProxyValidateData {
-            ip: data.get("ip").and_then(|v| v.as_str()).unwrap_or("").into(),
-            country_code: data
-                .get("country")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .into(),
+            ip: data.ip,
+            country_code: data.country,
             latitude: lat,
             longitude: lon,
-            timezone: data
-                .get("timezone")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .into(),
+            timezone: data.timezone,
         },
         "",
     )
@@ -996,12 +1055,14 @@ async fn script_runner_start(
                 continue;
             }
         };
-        let result = session
-            .execute_script(&payload.script)
-            .await
-            .unwrap_or_else(|e| e);
+        let result = match session.execute_script(&payload.script).await {
+            Ok(output) => output,
+            Err(error) => error.to_string(),
+        };
         results.push(json!({ "profile_id": profile_id, "result": result }));
-        let _ = session.quit().await;
+        if let Err(error) = session.quit().await {
+            tracing::warn!(profile_id = %profile_id, error = %error, "failed to quit script runner session");
+        }
     }
     ok_msg(json!({ "results": results }), "Script runner started")
 }
@@ -1036,8 +1097,10 @@ async fn stop_all(state: web::Data<Arc<AppState>>) -> ApiResult {
         // Close each session without holding the lock, so one slow browser
         // does not block the rest.
         let session = state.sessions.lock().await.remove(&id);
-        if let Some(mut session) = session {
-            let _ = session.quit().await;
+        if let Some(mut session) = session
+            && let Err(error) = session.quit().await
+        {
+            tracing::warn!(session_id = %id, error = %error, "failed to quit session during stop_all");
         }
         state.session_info.lock().await.remove(&id);
     }
@@ -1715,14 +1778,14 @@ mod tests {
 
     #[actix_web::test]
     async fn a_launch_failure_reports_the_step_that_failed() {
-        let failure = launch_failed(LaunchError {
-            stage: crate::session::Stage::Cookies,
-            message: "no cookies today".to_owned(),
-        });
+        let failure = launch_failed(LaunchError::new(
+            crate::session::Stage::Cookies,
+            "no cookies today",
+        ));
 
-        assert_eq!(failure.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(failure.body.status.error_code, "COOKIE_FAILED");
-        assert_eq!(failure.body.status.message, "no cookies today");
+        assert_eq!(failure.inner.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(failure.inner.body.status.error_code, "COOKIE_FAILED");
+        assert_eq!(failure.inner.body.status.message, "no cookies today");
     }
 
     #[actix_web::test]

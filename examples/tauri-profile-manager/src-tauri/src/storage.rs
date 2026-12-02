@@ -21,6 +21,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use ring::digest::{SHA256, digest};
@@ -59,6 +60,8 @@ pub enum StorageError {
     /// The passphrase does not open the existing vault. The vault was not
     /// touched.
     WrongPassphrase,
+    /// Creating the app-data directory failed.
+    DataDir(io::Error),
     /// The vault or the disk failed.
     Vault(String),
     /// Moving the old clear-text files into the vault failed. They were left
@@ -75,6 +78,12 @@ impl fmt::Display for StorageError {
                  set SB_PROFILE_PASSPHRASE, use the value the vault was created with; otherwise \
                  restore the system keychain item. The vault was not changed.",
             ),
+            Self::DataDir(error) => {
+                write!(
+                    f,
+                    "The profile vault failed: cannot create the data folder: {error}."
+                )
+            }
             Self::Vault(reason) => write!(f, "The profile vault failed: {reason}."),
             Self::Migration(error) => write!(
                 f,
@@ -85,7 +94,16 @@ impl fmt::Display for StorageError {
     }
 }
 
-impl std::error::Error for StorageError {}
+impl std::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Passphrase(error) => Some(error),
+            Self::DataDir(error) => Some(error),
+            Self::Migration(error) => Some(error),
+            Self::WrongPassphrase | Self::Vault(_) => None,
+        }
+    }
+}
 
 impl From<SeleniumBaseError> for StorageError {
     fn from(error: SeleniumBaseError) -> Self {
@@ -129,7 +147,7 @@ pub enum MigrationError {
     },
     /// A document read back out of the vault does not match what was imported.
     VerificationFailed {
-        /// The collection.
+        /// Vault collection name (`"profiles"`, `"tags"`, or `"folders"`).
         collection: &'static str,
         /// The document id.
         id: String,
@@ -414,25 +432,41 @@ async fn try_open(
 ) -> Result<Opened, StorageError> {
     tokio::fs::create_dir_all(dir)
         .await
-        .map_err(|error| StorageError::Vault(format!("cannot create the data folder: {error}")))?;
+        .map_err(StorageError::DataDir)?;
 
     let vault_path = dir.join(VAULT_FILE);
     // When in doubt, say it exists: that never generates a passphrase.
-    let vault_existed = vault_path.try_exists().unwrap_or(true);
-    let had_legacy_profiles = dir.join(Kind::Profiles.file_name()).exists();
+    let vault_existed = match tokio::fs::try_exists(&vault_path).await {
+        Ok(exists) => exists,
+        Err(error) => {
+            warn!(error = %error, "could not probe profile vault path; assuming it exists");
+            true
+        }
+    };
+    let legacy_profiles_path = dir.join(Kind::Profiles.file_name());
+    let had_legacy_profiles = match tokio::fs::try_exists(&legacy_profiles_path).await {
+        Ok(exists) => exists,
+        Err(error) => {
+            warn!(error = %error, "could not probe legacy profiles file");
+            false
+        }
+    };
 
     let (passphrase, source) =
         resolve_passphrase(env_passphrase, keychain, vault_existed).map_err(StorageError::from)?;
     let vault = ProfileVault::open(&vault_path, passphrase.expose()).await?;
 
-    let report = migrate_legacy(&vault, dir, &|path| std::fs::remove_file(path)).await?;
+    let report = migrate_legacy(&vault, dir, &|path| {
+        Box::pin(tokio::fs::remove_file(path.to_owned()))
+    })
+    .await?;
     let storage = ProfileStorage { vault };
     let mut data = storage.load().await?;
 
     // A brand-new install starts with two sample profiles, as the JSON store
     // did. Only once: deleting them must not bring them back.
     if !vault_existed && !had_legacy_profiles {
-        for profile in crate::store::default_profiles() {
+        for profile in crate::models::default_profiles() {
             storage.put_profile(&profile).await?;
         }
         data.profiles = storage.load().await?.profiles;
@@ -593,10 +627,12 @@ struct LegacyFile {
 /// so a field the app would drop is a failure, not a silent loss.
 ///
 /// Returns `None` when there was nothing to import.
+type RemoveFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
 pub(crate) async fn migrate_legacy<S: DocStore>(
     store: &S,
     dir: &Path,
-    remove: &(dyn Fn(&Path) -> io::Result<()> + Sync),
+    remove: &(dyn Fn(&Path) -> RemoveFuture + Sync),
 ) -> Result<Option<MigrationReport>, StorageError> {
     let marker = match store.doc(META, IMPORT_MARKER).await? {
         Some(doc) => serde_json::from_value::<ImportMarker>(doc).ok(),
@@ -669,14 +705,14 @@ async fn finish<S: DocStore>(
     store: &S,
     files: &[LegacyFile],
     imported: usize,
-    remove: &(dyn Fn(&Path) -> io::Result<()> + Sync),
+    remove: &(dyn Fn(&Path) -> RemoveFuture + Sync),
 ) -> Result<MigrationReport, StorageError> {
     let mut report = MigrationReport {
         imported,
         not_removed: Vec::new(),
     };
     for file in files {
-        match remove(&file.path) {
+        match remove(&file.path).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -697,12 +733,13 @@ async fn read_legacy_files(dir: &Path) -> Result<Vec<LegacyFile>, StorageError> 
     let mut files = Vec::new();
     for kind in Kind::ALL {
         let path = dir.join(kind.file_name());
-        let present = path
-            .try_exists()
-            .map_err(|error| MigrationError::Unreadable {
-                file: kind.file_name(),
-                reason: error.kind().to_string(),
-            })?;
+        let present =
+            tokio::fs::try_exists(&path)
+                .await
+                .map_err(|error| MigrationError::Unreadable {
+                    file: kind.file_name(),
+                    reason: error.kind().to_string(),
+                })?;
         if !present {
             continue;
         }
@@ -927,8 +964,9 @@ mod tests {
         }
     }
 
-    fn really_remove(path: &Path) -> io::Result<()> {
-        std::fs::remove_file(path)
+    fn really_remove(path: &Path) -> RemoveFuture {
+        let path = path.to_owned();
+        Box::pin(async move { tokio::fs::remove_file(&path).await })
     }
 
     // ---- error and comparison helpers ----
@@ -1171,12 +1209,15 @@ mod tests {
     async fn a_file_that_cannot_be_deleted_is_reported_and_not_imported_again() {
         let dir = legacy_dir();
         let store = LossyStore::new(None, None).await;
-        let stubborn = |path: &Path| -> io::Result<()> {
-            if path.ends_with("tags.json") {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
-            } else {
-                std::fs::remove_file(path)
-            }
+        let stubborn = |path: &Path| -> RemoveFuture {
+            let path = path.to_owned();
+            Box::pin(async move {
+                if path.ends_with("tags.json") {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    tokio::fs::remove_file(&path).await
+                }
+            })
         };
 
         let report = migrate_legacy(&store, dir.path(), &stubborn)
@@ -1221,12 +1262,15 @@ mod tests {
     async fn a_different_file_after_an_interrupted_cleanup_is_refused() {
         let dir = legacy_dir();
         let store = LossyStore::new(None, None).await;
-        let stubborn = |path: &Path| -> io::Result<()> {
-            if path.ends_with("tags.json") {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
-            } else {
-                std::fs::remove_file(path)
-            }
+        let stubborn = |path: &Path| -> RemoveFuture {
+            let path = path.to_owned();
+            Box::pin(async move {
+                if path.ends_with("tags.json") {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    tokio::fs::remove_file(&path).await
+                }
+            })
         };
         migrate_legacy(&store, dir.path(), &stubborn).await.unwrap();
         write_legacy(
