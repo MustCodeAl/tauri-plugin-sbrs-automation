@@ -3,3 +3,6 @@ target/
 /permissions/schemas
 .DS_Store
 node_modules/
+/.mise/
+/.cargo/
+/.cargo-audit/

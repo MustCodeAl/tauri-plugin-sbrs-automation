@@ -48,6 +48,8 @@ variables:
   CARGO_TERM_COLOR: always
   # A GitLab cache can only hold paths inside the project folder, so cargo keeps its registry there.
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
+  MISE_VERSION: "v2026.12.0"
+  MISE_INSTALL_PATH: /usr/local/bin/mise
 
 .rules_automatic:
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -57,8 +59,19 @@ variables:
     when: manual
     allow_failure: true
 
+.mise_install:
+  - command -v mise >/dev/null || curl --proto '=https' --tlsv1.2 -fsSL https://mise.run | sh
+  - mise --version
+  - mise install
+
 .rust:
   image: rust:${RUST_VERSION}-bookworm
+  variables:
+    MISE_ENABLE_TOOLS: rust
+  before_script:
+    - !reference [.mise_install]
+    - mise exec -- rustup component add clippy rustfmt
+    - mise exec -- rustup show active-toolchain
 
 # The cargo registry and the build folder, keyed by Cargo.lock. Saved even when the job fails: a
 # failed test run still built every dependency. Test executables are linked again on the next run,
@@ -91,13 +104,11 @@ gate:
     - !reference [.rules_automatic]
   timeout: 1h
   script:
-    - rustc --version
-    - cargo --version
-    - rustup component add rustfmt clippy
-    - cargo fmt --all -- --check
-    - cargo clippy --all-targets --all-features -- -D warnings
+    - mise exec -- cargo --version
+    - mise run fmt
+    - mise run lint
 
-# `tests/bridge_js.rs` runs the page script's tests with Node.js.
+# `tests/bridge_js.rs` runs the page script's tests with Node.js (provided by mise).
 test:
   extends:
     - .rust
@@ -105,42 +116,67 @@ test:
   rules:
     - !reference [.rules_automatic]
   timeout: 1h
-  before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq --no-install-recommends nodejs
-    - node --version
+  variables:
+    MISE_ENABLE_TOOLS: rust,node
+    MISE_DATA_DIR: $CI_PROJECT_DIR/.mise
+    MISE_CACHE_DIR: $CI_PROJECT_DIR/.mise/cache
   script:
-    - cargo test --all-features --no-fail-fast
+    - mise exec -- node --version
+    - mise run test
+    - mise run doc
 
 # `bun run check` is `tsc --noEmit`.
 typecheck:
-  image: oven/bun:1
+  image: ghcr.io/jdx/mise:2026.12.0-debian
   rules:
     - !reference [.rules_automatic]
+  variables:
+    MISE_ENABLE_TOOLS: bun
+    MISE_DATA_DIR: $CI_PROJECT_DIR/.mise
+    MISE_CACHE_DIR: $CI_PROJECT_DIR/.mise/cache
+  cache:
+    key:
+      prefix: mise-typecheck-amd64
+      files:
+        - mise.toml
+    paths:
+      - .mise/installs/
+      - .mise/cache/
+    when: always
+  before_script:
+    - mise install
   script:
-    - bun install --frozen-lockfile
-    - bun run check
+    - mise run check-ts
 
 supply-chain:
   extends: .rust
   rules:
     - !reference [.rules_automatic]
+  variables:
+    MISE_ENABLE_TOOLS: rust,cargo-deny
+    MISE_DATA_DIR: $CI_PROJECT_DIR/.mise
+    MISE_CACHE_DIR: $CI_PROJECT_DIR/.mise/cache
   cache:
-    key:
-      prefix: supply-chain
-      files:
-        - Cargo.lock
-    paths:
-      - .cargo/bin/
-      - .cargo/.crates.toml
-      - .cargo/.crates2.json
-      - .cargo/registry/index/
-      - .cargo/registry/cache/
-      - .cargo/git/db/
-    when: always
+    - key:
+        prefix: supply-chain
+        files:
+          - Cargo.lock
+      paths:
+        - .cargo-audit/
+        - .cargo/registry/index/
+        - .cargo/registry/cache/
+        - .cargo/git/db/
+      when: always
+    - key:
+        prefix: mise-supply-chain-amd64
+        files:
+          - mise.toml
+      paths:
+        - .mise/installs/
+        - .mise/cache/
+      when: always
   script:
-    - export PATH="$CARGO_HOME/bin:$PATH"
-    - cargo install --locked --version '^0.20' cargo-deny
-    - cargo install --locked cargo-audit
-    - cargo deny --all-features check
-    - cargo audit
+    - mise exec -- cargo install --locked --root .cargo-audit cargo-audit
+    - export PATH="$CI_PROJECT_DIR/.cargo-audit/bin:$PATH"
+    - mise run deny
+    - mise exec -- cargo audit
