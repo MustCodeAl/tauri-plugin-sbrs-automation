@@ -18,7 +18,11 @@ impl<'a, R: Runtime> Native<'a, R> {
 
 /// A window operation that failed, as a WebDriver error.
 fn refused(error: tauri::Error) -> WebDriverError {
-    WebDriverError::with_source("unknown error", "the window refused", error)
+    WebDriverError::with_source(
+        crate::webdriver::W3C_UNHANDLED_ERROR_CODE,
+        "the window refused",
+        error,
+    )
 }
 
 impl<R: Runtime> NativeWindow for Native<'_, R> {
@@ -81,8 +85,7 @@ impl<R: Runtime> NativeWindow for Native<'_, R> {
     }
 
     fn resize_to(&self, width: f64, height: f64) -> Result<(), WebDriverError> {
-        // Tauri sizes the inside of the window, WebDriver the outside: take
-        // the frame off, as it is now.
+        // Subtract frame chrome because Tauri sizes inner content while WebDriver sizes the outer window.
         let outer = self.rect()?;
         let scale = self.0.scale_factor().map_err(refused)?;
         let inner = self

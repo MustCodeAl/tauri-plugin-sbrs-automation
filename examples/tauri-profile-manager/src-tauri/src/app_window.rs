@@ -123,17 +123,22 @@ fn proxy_url(proxy: Option<&str>) -> Option<(ProxyUrl, Option<Proxy>)> {
     Some((ProxyUrl(url), login))
 }
 
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FNV1A_64_SEED_LO: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_SEED_HI: u64 = 0x8422_2325_cbf2_9ce4;
+const DATA_STORE_HALF_BYTES: usize = 8;
+
 /// The window's own CEF profile: 16 bytes from its label (FNV-1a, twice), so
 /// each window has storage of its own.
 fn data_store_id(label: &str) -> [u8; 16] {
     let fnv = |seed: u64| {
         label.bytes().fold(seed, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            (hash ^ u64::from(byte)).wrapping_mul(FNV1A_64_PRIME)
         })
     };
     let mut id = [0u8; 16];
-    id[..8].copy_from_slice(&fnv(0xcbf2_9ce4_8422_2325).to_le_bytes());
-    id[8..].copy_from_slice(&fnv(0x8422_2325_cbf2_9ce4).to_le_bytes());
+    id[..DATA_STORE_HALF_BYTES].copy_from_slice(&fnv(FNV1A_64_SEED_LO).to_le_bytes());
+    id[DATA_STORE_HALF_BYTES..].copy_from_slice(&fnv(FNV1A_64_SEED_HI).to_le_bytes());
     id
 }
 
@@ -158,8 +163,7 @@ where
                 success,
                 result,
             } => observer.method_result(message_id, success, &result),
-            // With a proxy login, `Fetch` events are the window's own:
-            // the library never enables that domain here.
+            // Intercept Fetch events locally because the library never enables Fetch for proxy auth.
             DevToolsProtocol::Event { method, params } => match &login {
                 Some(login) if method.starts_with("Fetch.") => {
                     answer_fetch(&answerer, &method, &params, login, &answered);
@@ -207,8 +211,8 @@ fn answer_fetch<R>(
                 .send_dev_tools_message(message.to_string().as_bytes())
                 .map_err(AppWindowError::from_source)
         });
-    if let Err(e) = sent {
-        warn!(command, error = %e, "could not answer a paused request or a password prompt");
+    if let Err(error) = sent {
+        warn!(command, error = %error, "could not answer a paused request or a password prompt");
     }
 }
 
@@ -273,8 +277,7 @@ async fn prepare(
         )
     };
     if answers_proxy {
-        // Every request pauses and every password prompt is asked of the
-        // window; `answer_fetch` lets them go and answers the proxy's.
+        // Enable Fetch auth handling so `answer_fetch` can answer proxy credential prompts.
         channel
             .browser()
             .execute(
@@ -390,11 +393,10 @@ impl ProfileWindow {
         let window = WindowBuilder::new(manager, &label)
             .title(title)
             .inner_size(WIDTH, HEIGHT)
-            .min_inner_size(MIN_WIDTH, TOOLBAR_HEIGHT * 3.0)
+            .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
             .build()
             .map_err(failed)?;
-        // The toolbar is an app page: only it, never the site, can ask the
-        // app for anything (`capabilities/toolbar.json`).
+        // Isolate the toolbar in an app-origin child webview so external pages cannot invoke IPC (`capabilities/toolbar.json`).
         let toolbar = window
             .add_child(
                 WebviewBuilder::new(
@@ -405,8 +407,7 @@ impl ProfileWindow {
                 .size(LogicalSize::new(WIDTH, TOOLBAR_HEIGHT)),
             )
             .map_err(failed)?;
-        // The page opens at a blank page and goes to `url` only after the
-        // plan is in: the overrides apply from the next request on.
+        // Open on `about:blank` first so stealth overrides apply before the first navigation request.
         let reports_to = toolbar.label().to_owned();
         let mut page =
             WebviewBuilder::new(page_label(&label), WebviewUrl::External(start_url(None)?))
@@ -434,11 +435,10 @@ impl ProfileWindow {
             .insert(&label, channel.clone());
         let app_handle = manager.app_handle().clone();
         tauri::async_runtime::spawn(async move {
-            // A window the plan could not reach stays off the site: it would
-            // show the real browser.
+            // Destroy the window if stealth setup fails so the site never sees the unmasked browser.
             match prepare(&channel, &plan, &cookies, &referrer_rules, answers_proxy).await {
-                Err(e) => {
-                    error!(window = %label, error = %e, "could not apply the profile's stealth: closing the window");
+                Err(error) => {
+                    error!(window = %label, error = %error, "could not apply the profile's stealth: closing the window");
                     let _ = window.destroy();
                 }
                 Ok(interception) => {
@@ -448,9 +448,9 @@ impl ProfileWindow {
                             .keep_interception(&label, interception);
                     }
                     if url.as_str() != BLANK
-                        && let Err(e) = page.navigate(url)
+                        && let Err(error) = page.navigate(url)
                     {
-                        error!(window = %label, error = %e, "could not go to the page");
+                        error!(window = %label, error = %error, "could not go to the page");
                     }
                 }
             }
@@ -465,6 +465,8 @@ const HEIGHT: f64 = 820.0;
 const MIN_WIDTH: f64 = 480.0;
 /// The height of the toolbar above the page, in logical pixels.
 const TOOLBAR_HEIGHT: f64 = 44.0;
+/// Minimum window height (three toolbar heights) so toolbar and content stay usable.
+const MIN_HEIGHT: f64 = TOOLBAR_HEIGHT * 3.0;
 /// The event the page's loads are reported to its toolbar with.
 const PAGE_EVENT: &str = "profile-page";
 
@@ -595,7 +597,7 @@ pub async fn control(
                         .await
                 }
                 Ok(None) => return Ok(()),
-                Err(e) => Err(e),
+                Err(error) => Err(error),
             }
         }
         (None, None) => return Ok(()),
@@ -730,8 +732,7 @@ mod tests {
             params["authChallengeResponse"],
             json!({ "response": "ProvideCredentials", "username": "alice", "password": "fake-pw-7" })
         );
-        // The same request asking again means the login was wrong: cancel
-        // rather than answer in a loop.
+        // Cancel on repeat challenges for the same request so wrong credentials never loop.
         let (_, again) =
             fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered).unwrap();
         assert_eq!(again["authChallengeResponse"]["response"], "CancelAuth");

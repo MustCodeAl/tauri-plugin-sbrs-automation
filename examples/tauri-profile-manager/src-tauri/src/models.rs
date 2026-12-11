@@ -7,6 +7,17 @@ use seleniumbase_rs::{Browser, BrowserConfig, DriverMode, SeleniumBaseError};
 use seleniumbase_rs_stealth::identity::Fingerprint;
 use seleniumbase_rs_stealth::identity::profile_payloads::ProfileParams;
 
+const HTTP_OK: u16 = 200;
+const HTTP_BAD_REQUEST: u16 = 400;
+
+/// Default geolocation accuracy radius (in meters) when unspecified on a profile.
+pub(crate) const DEFAULT_GEOLOCATION_ACCURACY_METERS: f64 = 100.0;
+
+const NYC_LATITUDE: f64 = 40.7128;
+const NYC_LONGITUDE: f64 = -74.0060;
+const LONDON_LATITUDE: f64 = 51.5074;
+const LONDON_LONGITUDE: f64 = -0.1278;
+
 /// Common API status wrapper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiStatus {
@@ -19,7 +30,7 @@ impl ApiStatus {
     pub fn ok(message: impl Into<String>) -> Self {
         Self {
             error_code: "".into(),
-            http_code: 200,
+            http_code: HTTP_OK,
             message: message.into(),
         }
     }
@@ -27,7 +38,7 @@ impl ApiStatus {
     pub fn err(code: impl Into<String>, msg: impl Into<String>) -> Self {
         Self {
             error_code: code.into(),
-            http_code: 400,
+            http_code: HTTP_BAD_REQUEST,
             message: msg.into(),
         }
     }
@@ -154,13 +165,43 @@ impl fmt::Debug for Profile {
     }
 }
 
+/// Why a [`Profile`] cannot be created or launched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileValidationError {
+    EmptyName,
+    MissingWebDriverUrl,
+    InvalidUserDataDir,
+    InvalidReferrerUrlMatch(String),
+    ReferrerHeaderLineBreak,
+}
+
+impl fmt::Display for ProfileValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => f.write_str("A profile needs a name"),
+            Self::MissingWebDriverUrl => f.write_str("A WebDriver profile needs a WebDriver URL"),
+            Self::InvalidUserDataDir => {
+                f.write_str("user_data_dir must be non-empty without NUL or `..` segments")
+            }
+            Self::InvalidReferrerUrlMatch(url_match) => {
+                write!(f, "Invalid referrer rule url_match `{url_match}`")
+            }
+            Self::ReferrerHeaderLineBreak => {
+                f.write_str("Referrer rule header values cannot contain line breaks")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProfileValidationError {}
+
 impl Profile {
     /// Builds a profile from a creation payload.
     ///
     /// # Errors
     ///
     /// See [`validate`](Self::validate).
-    pub fn from_new(id: String, new: NewProfile) -> Result<Self, String> {
+    pub fn from_new(id: String, new: NewProfile) -> Result<Self, ProfileValidationError> {
         let profile = Self {
             id,
             name: new.name,
@@ -195,14 +236,15 @@ impl Profile {
     ///
     /// # Errors
     ///
-    /// Returns a message when the name is empty, or when a WebDriver profile
-    /// has no WebDriver URL. A Pure CDP profile needs no URL.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Returns [`ProfileValidationError`] when the name is empty, a WebDriver
+    /// profile has no URL, `user_data_dir` is unsafe, or a referrer rule is
+    /// malformed. A Pure CDP profile needs no URL.
+    pub fn validate(&self) -> Result<(), ProfileValidationError> {
         if self.name.trim().is_empty() {
-            return Err("A profile needs a name".to_owned());
+            return Err(ProfileValidationError::EmptyName);
         }
         if self.engine.needs_container() && self.container_url.trim().is_empty() {
-            return Err("A WebDriver profile needs a WebDriver URL".to_owned());
+            return Err(ProfileValidationError::MissingWebDriverUrl);
         }
         if let Some(ref dir) = self.user_data_dir {
             let text = dir.to_string_lossy();
@@ -210,9 +252,7 @@ impl Profile {
                 || text.contains('\0')
                 || dir.components().any(|c| matches!(c, Component::ParentDir))
             {
-                return Err(
-                    "user_data_dir must be non-empty without NUL or `..` segments".to_owned(),
-                );
+                return Err(ProfileValidationError::InvalidUserDataDir);
             }
         }
         for rule in &self.referrer_rules {
@@ -222,14 +262,13 @@ impl Profile {
                     .chars()
                     .any(|c| c.is_control() || c.is_whitespace())
             {
-                return Err(format!(
-                    "Invalid referrer rule url_match `{}`",
-                    rule.url_match
+                return Err(ProfileValidationError::InvalidReferrerUrlMatch(
+                    rule.url_match.clone(),
                 ));
             }
             for header in rule.replace_with.iter().chain(rule.policy.iter()) {
                 if header.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                    return Err("Referrer rule header values cannot contain line breaks".to_owned());
+                    return Err(ProfileValidationError::ReferrerHeaderLineBreak);
                 }
             }
         }
@@ -382,7 +421,6 @@ pub struct ProxyValidateData {
 }
 
 #[derive(Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct CookieImportRequest {
     pub profile_id: String,
     #[serde(default)]
@@ -407,16 +445,6 @@ impl fmt::Debug for CookieImportRequest {
 #[derive(Clone, Debug, Deserialize)]
 pub struct CookieExportRequest {
     pub profile_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct StartProfileRequest {
-    pub profile_id: String,
-    #[serde(default)]
-    pub automation: String,
-    #[serde(default)]
-    pub prefs: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -471,9 +499,9 @@ pub(crate) fn default_profiles() -> Vec<Profile> {
             user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
             proxy: None,
             locale: Some("en-US".into()),
-            latitude: Some(40.7128),
-            longitude: Some(-74.0060),
-            accuracy: Some(100.0),
+            latitude: Some(NYC_LATITUDE),
+            longitude: Some(NYC_LONGITUDE),
+            accuracy: Some(DEFAULT_GEOLOCATION_ACCURACY_METERS),
             headless: false,
             tags: vec![],
             folder_id: "default".into(),
@@ -493,9 +521,9 @@ pub(crate) fn default_profiles() -> Vec<Profile> {
             user_agent: Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
             proxy: None,
             locale: Some("en-GB".into()),
-            latitude: Some(51.5074),
-            longitude: Some(-0.1278),
-            accuracy: Some(100.0),
+            latitude: Some(LONDON_LATITUDE),
+            longitude: Some(LONDON_LONGITUDE),
+            accuracy: Some(DEFAULT_GEOLOCATION_ACCURACY_METERS),
             headless: false,
             tags: vec![],
             folder_id: "default".into(),
@@ -641,7 +669,8 @@ mod tests {
 
         let error = Profile::from_new("p".to_owned(), new).unwrap_err();
 
-        assert!(error.contains("WebDriver URL"), "{error}");
+        assert_eq!(error, ProfileValidationError::MissingWebDriverUrl);
+        assert!(error.to_string().contains("WebDriver URL"), "{error}");
     }
 
     #[test]

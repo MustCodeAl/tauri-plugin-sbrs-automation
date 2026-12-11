@@ -93,6 +93,12 @@ impl ResponseError for ApiErrorResponse {
     }
 }
 
+impl From<ProfileValidationError> for ApiErrorResponse {
+    fn from(error: ProfileValidationError) -> Self {
+        bad_request_source("", error)
+    }
+}
+
 impl From<PersistError> for ApiErrorResponse {
     /// A profile store that cannot be read or written is a server-side
     /// condition, not a mistake in the request.
@@ -109,15 +115,19 @@ impl From<PersistError> for ApiErrorResponse {
 
 pub type ApiResult = Result<HttpResponse, ApiErrorResponse>;
 
-fn err(code: u16, msg: impl Into<String>) -> ApiResult {
+const CORS_PREFLIGHT_MAX_AGE_SECS: usize = 600;
+const DEFAULT_WEBDRIVER_PORT: u16 = 4444;
+const PROXY_VALIDATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn err(status_code: StatusCode, msg: impl Into<String>) -> ApiResult {
     let status = ApiStatus {
         error_code: "ERROR".into(),
-        http_code: code,
+        http_code: status_code.as_u16(),
         message: msg.into(),
     };
     Err(ApiErrorResponse {
         inner: Box::new(ApiErrorInner {
-            status: StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            status: status_code,
             body: ApiResponse::err(status),
             source: None,
         }),
@@ -176,19 +186,17 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(twofa_enable);
 }
 
-/// Origins the app's own window is served from.
+/// Origins the app's own window is served from (`tauri://localhost` on macOS/Linux/iOS,
+/// `http(s)://tauri.localhost` on Windows/Android, and `http://localhost:1420` for `tauri dev`).
 ///
 /// Tauri serves the frontend from a custom scheme rather than from the API's
 /// origin, so the window is cross-origin to this server and needs an explicit
 /// CORS allowance. Everything else is refused, which stops an ordinary web
 /// page from reading a response even though it can reach loopback.
 const ALLOWED_ORIGINS: [&str; 4] = [
-    // macOS, Linux, iOS
     "tauri://localhost",
-    // Windows, Android
     "http://tauri.localhost",
     "https://tauri.localhost",
-    // `tauri dev` with a local frontend server
     "http://localhost:1420",
 ];
 
@@ -213,7 +221,7 @@ fn cors_policy() -> Cors {
         .allowed_methods(["GET", "POST", "DELETE"])
         .allowed_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
         .block_on_origin_mismatch(true)
-        .max_age(600);
+        .max_age(CORS_PREFLIGHT_MAX_AGE_SECS);
     for origin in ALLOWED_ORIGINS {
         cors = cors.allowed_origin(origin);
     }
@@ -227,8 +235,7 @@ fn host_is_loopback(req: &ServiceRequest) -> bool {
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
     else {
-        // HTTP/2 omits Host in favour of :authority, which actix surfaces
-        // through the URI instead.
+        // Fall back to the URI host because HTTP/2 omits Host in favour of :authority.
         return req
             .uri()
             .host()
@@ -390,8 +397,7 @@ async fn profile_create(
     state: web::Data<Arc<AppState>>,
     payload: web::Json<NewProfile>,
 ) -> ApiResult {
-    let profile =
-        Profile::from_new(Uuid::new_v4().to_string(), payload.into_inner()).map_err(bad_request)?;
+    let profile = Profile::from_new(Uuid::new_v4().to_string(), payload.into_inner())?;
     state.add_profile(profile.clone()).await?;
     info!(profile_id = %profile.id, name = %profile.name, "created profile via api");
     ok_msg(profile, "Profile created")
@@ -402,9 +408,9 @@ async fn profile_get(state: web::Data<Arc<AppState>>, path: web::Path<String>) -
     state.ensure_storage()?;
     let id = path.into_inner();
     let profiles = state.profiles.lock().await;
-    match profiles.iter().find(|p| p.id == id).cloned() {
-        Some(p) => ok(p),
-        None => err(404, "Profile not found"),
+    match profiles.iter().find(|profile| profile.id == id).cloned() {
+        Some(profile) => ok(profile),
+        None => err(StatusCode::NOT_FOUND, "Profile not found"),
     }
 }
 
@@ -421,76 +427,82 @@ async fn profile_update(
         .lock()
         .await
         .iter()
-        .find(|p| p.id == id)
+        .find(|profile| profile.id == id)
         .cloned();
     let Some(mut profile) = found else {
-        return err(404, "Profile not found");
+        return err(StatusCode::NOT_FOUND, "Profile not found");
     };
     let payload = payload.into_inner();
-    if let Some(v) = payload.get("name").and_then(|v| v.as_str()) {
-        profile.name = v.to_owned();
+    if let Some(name) = payload.get("name").and_then(Value::as_str) {
+        profile.name = name.to_owned();
     }
-    if let Some(v) = payload.get("container_url").and_then(|v| v.as_str()) {
-        profile.container_url = v.to_owned();
+    if let Some(container_url) = payload.get("container_url").and_then(Value::as_str) {
+        profile.container_url = container_url.to_owned();
     }
-    if let Some(v) = payload.get("engine") {
-        match serde_json::from_value::<Engine>(v.clone()) {
+    if let Some(engine_value) = payload.get("engine") {
+        match serde_json::from_value::<Engine>(engine_value.clone()) {
             Ok(engine) => profile.engine = engine,
             Err(_) => {
-                return err(400, "Invalid engine: expected \"WebDriver\" or \"PureCdp\"");
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid engine: expected \"WebDriver\" or \"PureCdp\"",
+                );
             }
         }
     }
-    if let Some(v) = payload.get("browser").and_then(|v| v.as_str())
-        && let Ok(browser) = serde_json::from_value::<seleniumbase_rs::Browser>(json!(v))
+    if let Some(browser_name) = payload.get("browser").and_then(Value::as_str)
+        && let Ok(browser) = serde_json::from_value::<seleniumbase_rs::Browser>(json!(browser_name))
     {
         profile.browser = browser;
     }
-    if let Some(v) = payload.get("mode").and_then(|v| v.as_str())
-        && let Ok(mode) = serde_json::from_value::<seleniumbase_rs::DriverMode>(json!(v))
+    if let Some(mode_name) = payload.get("mode").and_then(Value::as_str)
+        && let Ok(mode) = serde_json::from_value::<seleniumbase_rs::DriverMode>(json!(mode_name))
     {
         profile.mode = mode;
     }
-    if let Some(v) = payload.get("folder_id").and_then(|v| v.as_str()) {
-        profile.folder_id = v.to_owned();
+    if let Some(folder_id) = payload.get("folder_id").and_then(Value::as_str) {
+        profile.folder_id = folder_id.to_owned();
     }
-    if let Some(v) = payload.get("user_agent").and_then(|v| v.as_str()) {
-        profile.user_agent = Some(v.to_owned());
+    if let Some(user_agent) = payload.get("user_agent").and_then(Value::as_str) {
+        profile.user_agent = Some(user_agent.to_owned());
     }
-    if let Some(v) = payload.get("proxy").and_then(|v| v.as_str()) {
-        profile.proxy = Some(v.to_owned());
+    if let Some(proxy) = payload.get("proxy").and_then(Value::as_str) {
+        profile.proxy = Some(proxy.to_owned());
     }
-    if let Some(v) = payload.get("locale").and_then(|v| v.as_str()) {
-        profile.locale = Some(v.to_owned());
+    if let Some(locale) = payload.get("locale").and_then(Value::as_str) {
+        profile.locale = Some(locale.to_owned());
     }
-    if let Some(v) = payload.get("latitude").and_then(|v| v.as_f64()) {
-        profile.latitude = Some(v);
+    if let Some(latitude) = payload.get("latitude").and_then(Value::as_f64) {
+        profile.latitude = Some(latitude);
     }
-    if let Some(v) = payload.get("longitude").and_then(|v| v.as_f64()) {
-        profile.longitude = Some(v);
+    if let Some(longitude) = payload.get("longitude").and_then(Value::as_f64) {
+        profile.longitude = Some(longitude);
     }
-    if let Some(v) = payload.get("accuracy").and_then(|v| v.as_f64()) {
-        profile.accuracy = Some(v);
+    if let Some(accuracy) = payload.get("accuracy").and_then(Value::as_f64) {
+        profile.accuracy = Some(accuracy);
     }
-    if let Some(v) = payload.get("headless").and_then(|v| v.as_bool()) {
-        profile.headless = v;
+    if let Some(headless) = payload.get("headless").and_then(Value::as_bool) {
+        profile.headless = headless;
     }
-    if let Some(v) = payload.get("tags").and_then(|v| v.as_array()) {
-        profile.tags = v
+    if let Some(tags) = payload.get("tags").and_then(Value::as_array) {
+        profile.tags = tags
             .iter()
-            .filter_map(|x| x.as_str().map(String::from))
+            .filter_map(|tag| tag.as_str().map(String::from))
             .collect();
     }
-    if let Some(v) = payload.get("fingerprint") {
-        if v.is_null() {
+    if let Some(fingerprint_value) = payload.get("fingerprint") {
+        if fingerprint_value.is_null() {
             profile.fingerprint = None;
         } else {
             match serde_json::from_value::<seleniumbase_rs_stealth::identity::Fingerprint>(
-                v.clone(),
+                fingerprint_value.clone(),
             ) {
                 Ok(fp) => profile.fingerprint = Some(fp),
-                Err(e) => {
-                    return err(400, format!("Invalid fingerprint payload: {e}"));
+                Err(error) => {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid fingerprint payload: {error}"),
+                    );
                 }
             }
         }
@@ -501,12 +513,15 @@ async fn profile_update(
         >(payload.get("parameters").cloned().unwrap_or_default())
         {
             Ok(params) => profile.external_profile = Some(params),
-            Err(e) => return err(400, format!("Invalid parameters: {e}")),
+            Err(error) => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid parameters: {error}"),
+                );
+            }
         }
     }
-    if let Err(message) = profile.validate() {
-        return err(400, message);
-    }
+    profile.validate()?;
     state.update_profile(profile.clone()).await?;
     ok(profile)
 }
@@ -515,7 +530,7 @@ async fn profile_update(
 async fn profile_delete(state: web::Data<Arc<AppState>>, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     if !state.delete_profile(&id).await? {
-        return err(404, "Profile not found");
+        return err(StatusCode::NOT_FOUND, "Profile not found");
     }
     ok_msg(json!({ "deleted": true }), "Profile removed")
 }
@@ -530,17 +545,16 @@ async fn profile_start(
     state.ensure_storage()?;
     let profile = {
         let profiles = state.profiles.lock().await;
-        profiles.iter().find(|p| p.id == id).cloned()
+        profiles.iter().find(|profile| profile.id == id).cloned()
     };
     let Some(profile) = profile else {
-        return err(404, "Profile not found");
+        return err(StatusCode::NOT_FOUND, "Profile not found");
     };
 
     let session = Session::launch(&profile, query.get("url").map(String::as_str))
         .await
         .map_err(launch_failed)?;
-    // A Pure CDP session has a DevTools endpoint of its own; a WebDriver one
-    // is reached at its server's address.
+    // Fall back to the container URL because only Pure CDP sessions expose a DevTools endpoint.
     let (port, ws_endpoint) = session.debug_endpoint().unwrap_or_else(|| {
         (
             webdriver_port(&profile.container_url),
@@ -595,8 +609,8 @@ fn webdriver_port(container_url: &str) -> u16 {
     container_url
         .rsplit(':')
         .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4444)
+        .and_then(|port_str| port_str.parse().ok())
+        .unwrap_or(DEFAULT_WEBDRIVER_PORT)
 }
 
 #[get("/api/v1/profiles/{id}/stop")]
@@ -606,11 +620,11 @@ async fn profile_stop(state: web::Data<Arc<AppState>>, path: web::Path<String>) 
         let infos = state.session_info.lock().await;
         infos
             .values()
-            .find(|s| s.profile_id == id)
-            .map(|s| s.session_id.clone())
+            .find(|info| info.profile_id == id)
+            .map(|info| info.session_id.clone())
     };
     let Some(session_id) = session_id else {
-        return err(404, "No active session for profile");
+        return err(StatusCode::NOT_FOUND, "No active session for profile");
     };
     // Take the session out before closing it, so closing a slow browser does
     // not hold up every other session.
@@ -619,8 +633,8 @@ async fn profile_stop(state: web::Data<Arc<AppState>>, path: web::Path<String>) 
     let mut session = session.ok_or_else(|| {
         ApiErrorResponse::new(StatusCode::NOT_FOUND, "NOT_FOUND", "Session not found")
     })?;
-    session.quit().await.map_err(|e| {
-        ApiErrorResponse::with_source(StatusCode::INTERNAL_SERVER_ERROR, "QUIT_FAILED", "", e)
+    session.quit().await.map_err(|error| {
+        ApiErrorResponse::with_source(StatusCode::INTERNAL_SERVER_ERROR, "QUIT_FAILED", "", error)
     })?;
     info!(session_id = %session_id, "stopped profile via api");
     ok_msg(json!({ "stopped": true }), "Profile stopped")
@@ -635,10 +649,10 @@ async fn profile_clone(state: web::Data<Arc<AppState>>, path: web::Path<String>)
         .lock()
         .await
         .iter()
-        .find(|p| p.id == id)
+        .find(|profile| profile.id == id)
         .cloned();
     let Some(mut clone) = source else {
-        return err(404, "Profile not found");
+        return err(StatusCode::NOT_FOUND, "Profile not found");
     };
     clone.id = Uuid::new_v4().to_string();
     clone.name = format!("{} (clone)", clone.name);
@@ -663,14 +677,14 @@ async fn profile_randomize(
         RandomizeRequest::default()
     } else {
         serde_json::from_slice(&body)
-            .map_err(|e| bad_request_source("Invalid randomize request", e))?
+            .map_err(|error| bad_request_source("Invalid randomize request", error))?
     };
     match state.randomize_fingerprint(&id, request).await? {
         Some(randomized) => {
             info!(profile_id = %id, os = ?randomized.os, "randomized fingerprint via api");
             ok_msg(randomized, "Fingerprint randomized")
         }
-        None => err(404, "Profile not found"),
+        None => err(StatusCode::NOT_FOUND, "Profile not found"),
     }
 }
 
@@ -679,12 +693,12 @@ async fn profile_export(state: web::Data<Arc<AppState>>, path: web::Path<String>
     state.ensure_storage()?;
     let id = path.into_inner();
     let profiles = state.profiles.lock().await;
-    match profiles.iter().find(|p| p.id == id).cloned() {
-        Some(p) => ok_msg(
-            serde_json::to_value(p).unwrap_or_default(),
+    match profiles.iter().find(|profile| profile.id == id).cloned() {
+        Some(profile) => ok_msg(
+            serde_json::to_value(profile).unwrap_or_default(),
             "Profile exported",
         ),
-        None => err(404, "Profile not found"),
+        None => err(StatusCode::NOT_FOUND, "Profile not found"),
     }
 }
 
@@ -729,13 +743,12 @@ async fn profile_import(state: web::Data<Arc<AppState>>, payload: web::Json<Valu
         }
     } else {
         return err(
-            400,
+            StatusCode::BAD_REQUEST,
             "Unrecognized profile JSON: expected container_url or parameters",
         );
     };
-    profile.validate().map_err(bad_request)?;
-    // An import is a new profile. Keeping an id that is already taken would
-    // leave two profiles in the list and one in the vault.
+    profile.validate()?;
+    // Reassign colliding ids on import so two profiles never share a vault key.
     let taken = state
         .profiles
         .lock()
@@ -761,15 +774,14 @@ async fn cookie_import(
         .lock()
         .await
         .iter()
-        .find(|p| p.id == payload.profile_id)
+        .find(|profile| profile.id == payload.profile_id)
         .cloned();
     let Some(mut profile) = found else {
-        return err(404, "Profile not found");
+        return err(StatusCode::NOT_FOUND, "Profile not found");
     };
     profile.cookies = payload.cookies.clone();
     state.update_profile(profile).await?;
 
-    // Apply to an active session for this profile, if any.
     let session_id = {
         state
             .session_info
@@ -813,10 +825,6 @@ async fn cookie_export(
         .map(|p| p.cookies.clone())
         .unwrap_or_default();
     ok_msg(json!({ "cookies": cookies }), "Cookies exported")
-}
-
-fn bad_request(msg: impl Into<String>) -> ApiErrorResponse {
-    ApiErrorResponse::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
 }
 
 fn bad_request_source(
@@ -879,21 +887,21 @@ fn parse_coords(loc: Option<&str>) -> (f64, f64) {
 #[post("/api/v1/proxy/validate")]
 async fn proxy_validate(payload: web::Json<ProxyValidateRequest>) -> ApiResult {
     let payload = payload.into_inner();
-    let proxy_url = if let (Some(u), Some(p)) = (payload.username, payload.password) {
+    let proxy_url = if let (Some(username), Some(password)) = (payload.username, payload.password) {
         format!(
             "{}://{}:{}@{}:{}",
-            payload.proxy_type, u, p, payload.host, payload.port
+            payload.proxy_type, username, password, payload.host, payload.port
         )
     } else {
         format!("{}://{}:{}", payload.proxy_type, payload.host, payload.port)
     };
 
-    let proxy =
-        reqwest::Proxy::all(&proxy_url).map_err(|e| bad_request_source("Invalid proxy", e))?;
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|error| bad_request_source("Invalid proxy", error))?;
 
     let client = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(PROXY_VALIDATION_TIMEOUT)
         .build()
         .map_err(internal_source)?;
 
@@ -948,16 +956,22 @@ async fn tag_update(
 ) -> ApiResult {
     let id = path.into_inner();
     state.ensure_storage()?;
-    let found = state.tags.lock().await.iter().find(|t| t.id == id).cloned();
+    let found = state
+        .tags
+        .lock()
+        .await
+        .iter()
+        .find(|tag| tag.id == id)
+        .cloned();
     let Some(mut tag) = found else {
-        return err(404, "Tag not found");
+        return err(StatusCode::NOT_FOUND, "Tag not found");
     };
     let payload = payload.into_inner();
-    if let Some(v) = payload.get("name").and_then(|v| v.as_str()) {
-        tag.name = v.to_owned();
+    if let Some(name) = payload.get("name").and_then(Value::as_str) {
+        tag.name = name.to_owned();
     }
-    if let Some(v) = payload.get("color").and_then(|v| v.as_str()) {
-        tag.color = v.to_owned();
+    if let Some(color) = payload.get("color").and_then(Value::as_str) {
+        tag.color = color.to_owned();
     }
     state.update_tag(tag.clone()).await?;
     ok(tag)
@@ -967,7 +981,7 @@ async fn tag_update(
 async fn tag_delete(state: web::Data<Arc<AppState>>, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     if !state.delete_tag(&id).await? {
-        return err(404, "Tag not found");
+        return err(StatusCode::NOT_FOUND, "Tag not found");
     }
     ok_msg(json!({ "deleted": true }), "Tag removed")
 }
@@ -1005,13 +1019,13 @@ async fn folder_update(
         .lock()
         .await
         .iter()
-        .find(|f| f.id == id)
+        .find(|folder| folder.id == id)
         .cloned();
     let Some(mut folder) = found else {
-        return err(404, "Folder not found");
+        return err(StatusCode::NOT_FOUND, "Folder not found");
     };
-    if let Some(v) = payload.into_inner().get("name").and_then(|v| v.as_str()) {
-        folder.name = v.to_owned();
+    if let Some(name) = payload.into_inner().get("name").and_then(Value::as_str) {
+        folder.name = name.to_owned();
     }
     state.update_folder(folder.clone()).await?;
     ok(folder)
@@ -1021,7 +1035,7 @@ async fn folder_update(
 async fn folder_delete(state: web::Data<Arc<AppState>>, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     if !state.delete_folder(&id).await? {
-        return err(404, "Folder not found");
+        return err(StatusCode::NOT_FOUND, "Folder not found");
     }
     ok_msg(json!({ "deleted": true }), "Folder removed")
 }
@@ -1045,13 +1059,16 @@ async fn script_runner_start(
     for profile_id in &payload.profile_ids {
         let profile = {
             let profiles = state.profiles.lock().await;
-            profiles.iter().find(|p| p.id == *profile_id).cloned()
+            profiles
+                .iter()
+                .find(|profile| profile.id == *profile_id)
+                .cloned()
         };
         let Some(profile) = profile else { continue };
         let mut session = match Session::launch(&profile, None).await {
             Ok(session) => session,
-            Err(e) => {
-                results.push(json!({ "profile_id": profile_id, "error": e.to_string() }));
+            Err(error) => {
+                results.push(json!({ "profile_id": profile_id, "error": error.to_string() }));
                 continue;
             }
         };
@@ -1165,11 +1182,14 @@ mod tests {
 
     #[actix_web::test]
     async fn api_tokens_are_unique_per_run() {
-        let a = AppState::new().api_token;
-        let b = AppState::new().api_token;
-        assert_ne!(a, b, "each run must mint its own token");
-        assert_eq!(a.len(), 64, "expected a 256-bit token as hex");
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        let first_token = AppState::new().api_token;
+        let second_token = AppState::new().api_token;
+        assert_ne!(
+            first_token, second_token,
+            "each run must mint its own token"
+        );
+        assert_eq!(first_token.len(), 64, "expected a 256-bit token as hex");
+        assert!(first_token.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[actix_web::test]
@@ -1315,8 +1335,7 @@ mod tests {
 
     #[actix_web::test]
     async fn foreign_origin_is_blocked_even_with_the_right_token() {
-        // Defence in depth: should the token ever leak, a page on another
-        // origin still cannot read responses.
+        // Defence in depth so even a leaked bearer token cannot let a foreign origin read responses.
         let state = test_state();
         let token = state.api_token.clone();
         let app = guarded_app!(state);
@@ -1516,7 +1535,6 @@ mod tests {
         .await;
         assert_eq!(deleted.status(), StatusCode::OK);
 
-        // Quit, then start again from the same directory.
         drop(app);
         drop(state);
         let restarted = vault_state(dir.path()).await;

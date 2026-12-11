@@ -189,10 +189,6 @@ impl From<MigrationError> for StorageError {
     }
 }
 
-// ----------------------------------------------------------------------
-// Documents
-// ----------------------------------------------------------------------
-
 /// JSON documents in named collections: the part of a vault this module uses.
 ///
 /// A trait so that a vault that loses data can stand in for the real one in
@@ -261,7 +257,7 @@ async fn load_typed<S: DocStore, T: DeserializeOwned>(
         .await?
         .into_iter()
         .map(|(id, doc)| {
-            // The serde error is dropped on purpose: it can quote a value.
+            // Drop the serde error intentionally so sensitive field values are never quoted in messages.
             serde_json::from_value(doc).map_err(|_| {
                 StorageError::Vault(format!("{collection}/{id} is not the expected document"))
             })
@@ -329,10 +325,6 @@ impl ProfileStorage {
         })
     }
 }
-
-// ----------------------------------------------------------------------
-// The state the app holds
-// ----------------------------------------------------------------------
 
 /// Whether profiles are being kept, and where.
 #[derive(Debug, Clone)]
@@ -435,7 +427,7 @@ async fn try_open(
         .map_err(StorageError::DataDir)?;
 
     let vault_path = dir.join(VAULT_FILE);
-    // When in doubt, say it exists: that never generates a passphrase.
+    // Assume the vault exists on probe errors so we never overwrite it with a freshly generated passphrase.
     let vault_existed = match tokio::fs::try_exists(&vault_path).await {
         Ok(exists) => exists,
         Err(error) => {
@@ -510,10 +502,6 @@ pub fn ensure_default_folder(folders: &mut Vec<Folder>) {
         );
     }
 }
-
-// ----------------------------------------------------------------------
-// Importing the old clear-text files
-// ----------------------------------------------------------------------
 
 /// The three files an earlier version kept in clear text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,8 +636,7 @@ pub(crate) async fn migrate_legacy<S: DocStore>(
     }
 
     if let Some(marker) = marker {
-        // An earlier start imported and verified these files but could not
-        // delete them. Finish that; do not import again.
+        // Resume cleanup without re-importing because an earlier run verified these files before failing to delete them.
         for file in &files {
             let name = file.kind.file_name();
             if marker.files.get(name) != Some(&file.digest) {
@@ -969,8 +956,6 @@ mod tests {
         Box::pin(async move { tokio::fs::remove_file(&path).await })
     }
 
-    // ---- error and comparison helpers ----
-
     #[test]
     fn a_wrong_passphrase_error_is_recognised_and_other_errors_are_not() {
         let wrong = StorageError::from(SeleniumBaseError::authentication("anything"));
@@ -1009,8 +994,6 @@ mod tests {
         assert!(!json_covers(&legacy, &json!({ "a": 1, "c": {} })));
         assert!(!json_covers(&json!({ "gone": 1 }), &json!({})));
     }
-
-    // ---- the import ----
 
     #[tokio::test]
     async fn legacy_files_are_imported_verified_and_then_deleted() {
@@ -1299,8 +1282,6 @@ mod tests {
         assert_eq!(tags[0].name, "Work", "the different file was not imported");
     }
 
-    // ---- opening the real vault ----
-
     #[tokio::test]
     async fn a_fresh_install_gets_the_sample_profiles_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1389,7 +1370,7 @@ mod tests {
         storage.put_profile(&profile).await.unwrap();
         drop(storage);
 
-        // Everything in the directory, the write-ahead log included.
+        // Scan every file in the vault directory so WAL files are checked for plaintext leaks too.
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             let text = String::from_utf8_lossy(&bytes);
@@ -1430,7 +1411,6 @@ mod tests {
         assert!(wrong.data.profiles.is_empty(), "no profiles may be shown");
         assert!(!wrong.state.status().ok);
 
-        // Nothing was overwritten: the right passphrase still finds the data.
         let again = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
         assert!(matches!(again.state, StorageState::Ready { .. }));
         assert!(again.data.profiles.iter().any(|p| p.name == "Precious"));

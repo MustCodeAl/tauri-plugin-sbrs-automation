@@ -281,6 +281,11 @@ fn host_os() -> OsType {
     }
 }
 
+/// Mask for the 53-bit integer precision limit of JavaScript `Number`.
+const JS_SAFE_SEED_MASK: u64 = (1 << 53) - 1;
+/// Default loopback HTTP port for the local profile manager API.
+const DEFAULT_API_PORT: u16 = 45001;
+
 /// A random seed of 53 bits, the most a JavaScript number holds exactly, so
 /// the window can show it and send it back unchanged.
 fn random_seed() -> Result<u64, PersistError> {
@@ -288,7 +293,7 @@ fn random_seed() -> Result<u64, PersistError> {
     getrandom::fill(&mut bytes).map_err(|_| {
         PersistError::Failed("the operating system could not supply a random seed".to_owned())
     })?;
-    Ok(u64::from_le_bytes(bytes) & ((1 << 53) - 1))
+    Ok(u64::from_le_bytes(bytes) & JS_SAFE_SEED_MASK)
 }
 
 /// Mints a 256-bit API token as hex.
@@ -300,7 +305,7 @@ fn generate_api_token() -> String {
 }
 
 pub fn next_api_port() -> u16 {
-    45001
+    DEFAULT_API_PORT
 }
 
 pub fn make_session_id() -> String {
@@ -338,7 +343,7 @@ mod tests {
         let state = vault_state(dir.path()).await;
         let before = state.profiles.lock().await.len();
 
-        // The vault caps ids at 256 bytes.
+        // Exceed the vault's 256-byte id cap so persistence fails before mutating the list.
         let error = state
             .add_profile(new_profile(&"x".repeat(300), "Too long"))
             .await

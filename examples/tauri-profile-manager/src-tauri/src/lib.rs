@@ -16,7 +16,10 @@ mod storage;
 mod store;
 
 use app_window::{AppWindowError, ProfileWindow};
-use models::{NewProfile, Profile, RandomizeRequest, Randomized, SessionInfo, StorageStatus};
+use models::{
+    NewProfile, Profile, ProfileValidationError, RandomizeRequest, Randomized, SessionInfo,
+    StorageStatus,
+};
 use seleniumbase_rs::SeleniumBaseError;
 use seleniumbase_rs_stealth::identity::OsType;
 use session::{LaunchError, Session, SessionError};
@@ -94,9 +97,9 @@ impl From<SeleniumBaseError> for CommandError {
     }
 }
 
-impl From<String> for CommandError {
-    fn from(message: String) -> Self {
-        Self::msg(message)
+impl From<ProfileValidationError> for CommandError {
+    fn from(error: ProfileValidationError) -> Self {
+        Self::from_source(error)
     }
 }
 
@@ -292,7 +295,11 @@ async fn set_session_geolocation(
         .get_mut(&session_id)
         .ok_or_else(|| CommandError::msg("Session not found"))?;
     Ok(session
-        .set_geolocation(latitude, longitude, accuracy.unwrap_or(100.0))
+        .set_geolocation(
+            latitude,
+            longitude,
+            accuracy.unwrap_or(models::DEFAULT_GEOLOCATION_ACCURACY_METERS),
+        )
         .await?)
 }
 
@@ -352,7 +359,7 @@ pub fn run() {
         .runtime(tauri_runtime_cef::Cef::default())
         .plugin(tauri_plugin_opener::init())
         .manage(app_window::OpenWindows::default());
-    // A WebDriver endpoint for the window, for `tests/e2e_automation.rs`.
+    // Only register the WebDriver endpoint under `e2e` so shipped builds expose no automation port.
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_sbrs_automation::init());
 
@@ -368,9 +375,12 @@ pub fn run() {
 
             std::thread::spawn(move || {
                 actix_web::rt::System::new().block_on(async move {
-                    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], next_api_port()));
-                    if let Err(e) = api::start_server(state, addr).await {
-                        error!(error = %e, "external profile API server stopped");
+                    let addr = std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        next_api_port(),
+                    ));
+                    if let Err(error) = api::start_server(state, addr).await {
+                        error!(error = %error, "external profile API server stopped");
                     }
                 });
             });

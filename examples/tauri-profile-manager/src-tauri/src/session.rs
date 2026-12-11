@@ -259,10 +259,6 @@ impl Session {
     }
 }
 
-// ----------------------------------------------------------------------
-// WebDriver
-// ----------------------------------------------------------------------
-
 async fn launch_webdriver(
     profile: &Profile,
     start_url: Option<&str>,
@@ -275,7 +271,7 @@ async fn launch_webdriver(
     match prepare_webdriver(&mut sb, profile, start_url).await {
         Ok(()) => Ok(Session::WebDriver(Box::new(sb))),
         Err(error) => {
-            // The session exists on the server by now; do not leave it there.
+            // Quit the remote session so a failed setup does not leak a browser on the server.
             if let Err(quit_error) = sb.quit().await {
                 tracing::warn!(
                     error = %quit_error,
@@ -401,13 +397,15 @@ fn geolocation(profile: &Profile) -> Option<(f64, f64, f64)> {
         .map(|g| (g.latitude, g.longitude, g.accuracy));
     external.or_else(|| {
         let (latitude, longitude) = profile.latitude.zip(profile.longitude)?;
-        Some((latitude, longitude, profile.accuracy.unwrap_or(100.0)))
+        Some((
+            latitude,
+            longitude,
+            profile
+                .accuracy
+                .unwrap_or(crate::models::DEFAULT_GEOLOCATION_ACCURACY_METERS),
+        ))
     })
 }
-
-// ----------------------------------------------------------------------
-// Pure CDP
-// ----------------------------------------------------------------------
 
 /// A Chrome the app launched and drives over the DevTools Protocol.
 ///
@@ -514,7 +512,7 @@ impl PureCdpSession {
         longitude: f64,
         accuracy: f64,
     ) -> Result<(), SessionError> {
-        // The profile may not have had a location when it launched.
+        // Grant permission here too because the profile may not have had a location at launch.
         grant_geolocation(&self.browser, &self.context).await?;
         self.page
             .emulation()
@@ -642,8 +640,6 @@ async fn apply_identity(
 ) -> Result<(), SessionError> {
     let fingerprint = resolve_fingerprint(profile);
     if let Some(fingerprint) = fingerprint.as_ref() {
-        // The script, the overrides and the permission grant for this tab's own
-        // context, without the proxy login a header would hand to every site.
         page.apply_fingerprint(fingerprint)
             .await
             .map_err(|e| SessionError::with_source("Failed to apply the fingerprint", e))?;
@@ -670,7 +666,7 @@ async fn apply_identity(
         page.execute(
             "Emulation.setUserAgentOverride",
             json!({
-                // A headless Chrome names itself in its user agent.
+                // Strip HeadlessChrome so headless sessions do not advertise automation in the UA.
                 "userAgent": user_agent.replace("HeadlessChrome", "Chrome"),
                 "acceptLanguage": accept_language(locale),
             }),
@@ -751,7 +747,7 @@ fn to_cdp_cookie(cookie: &BrowserCookie) -> Cookie {
         "strict" => converted.same_site(SameSite::Strict),
         "lax" => converted.same_site(SameSite::Lax),
         "none" | "no_restriction" => converted.same_site(SameSite::None),
-        // Unset, or a value the protocol has no word for.
+        // Leave unset because CDP rejects unrecognized SameSite enum strings.
         _ => converted,
     }
 }
@@ -792,7 +788,6 @@ mod tests {
             "Target.createBrowserContext",
             json!({ "browserContextId": "CTX1" }),
         );
-        // The tab the session opens lives in that context.
         mock.reply(
             "Target.getTargetInfo",
             json!({ "targetInfo": { "browserContextId": "CTX1" } }),
@@ -931,9 +926,7 @@ mod tests {
         let locale = mock.calls_to("Emulation.setLocaleOverride");
         assert_eq!(locale.len(), 1);
         assert_eq!(locale[0].params["locale"], "de-DE");
-        // `Emulation::locale` restates the user agent with the bare locale as the
-        // language; the session then overrides it once more, with the language
-        // a browser sends and without the headless marker. The last one counts.
+        // Assert on the second override because `Emulation::locale` sends a bare-locale UA before we rewrite it.
         let language = mock.calls_to("Emulation.setUserAgentOverride");
         assert_eq!(language.len(), 2);
         let last = &language[1].params;
@@ -983,7 +976,6 @@ mod tests {
             position(&mock, "Network.setUserAgentOverride") < position(&mock, "Page.navigate"),
             "the identity must be in place before the first navigation"
         );
-        // The fingerprint's locale is the one in effect, set once.
         assert_eq!(mock.calls_to("Emulation.setLocaleOverride").len(), 1);
     }
 
@@ -1181,7 +1173,6 @@ mod tests {
     #[tokio::test]
     async fn a_screenshot_is_saved_as_a_png_file() {
         let (browser, mock) = mocked();
-        // "PNGDATA" in base64.
         mock.reply("Page.captureScreenshot", json!({ "data": "UE5HREFUQQ==" }));
         let session = start(&browser, &pure_cdp_profile(json!({})), None)
             .await
@@ -1209,8 +1200,6 @@ mod tests {
         assert_eq!(port, browser.debugging_port());
         assert_eq!(address, browser.websocket_url());
     }
-
-    // ---- pure helpers ----
 
     #[test]
     fn launch_options_follow_the_profile_and_leave_the_proxy_to_the_context() {
@@ -1374,7 +1363,7 @@ mod tests {
         let (port, address) = session.debug_endpoint().expect("an endpoint");
         let dir = tempfile::tempdir().unwrap();
         let shot = match &session {
-            Session::PureCdp(s) => s.screenshot_into(dir.path()).await.unwrap(),
+            Session::PureCdp(cdp_session) => cdp_session.screenshot_into(dir.path()).await.unwrap(),
             Session::WebDriver(_) => unreachable!(),
         };
         let size = std::fs::metadata(&shot).unwrap().len();

@@ -53,6 +53,8 @@ mod appkit {
 
     /// The `NSWindowStyleMaskFullScreen` bit.
     const FULL_SCREEN_MASK: usize = 1 << 14;
+    /// How long to wait for the main thread to read `NSWindow` state.
+    const MAIN_THREAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// What the `NSWindow` says, read on the main thread.
     pub(super) fn describe<R: Runtime>(window: &WebviewWindow<R>) -> String {
@@ -60,14 +62,14 @@ mod appkit {
         let target = window.clone();
         if window
             .run_on_main_thread(move || {
-                // The receiver may have given up already.
+                // Ignore send errors because the caller may have already timed out.
                 let _ = sender.send(read(&target));
             })
             .is_err()
         {
             return "the main thread cannot be reached".to_owned();
         }
-        match answer.recv_timeout(Duration::from_secs(5)) {
+        match answer.recv_timeout(MAIN_THREAD_READ_TIMEOUT) {
             Ok(description) => description,
             Err(mpsc::RecvTimeoutError::Timeout) => "the main thread did not answer".to_owned(),
             Err(mpsc::RecvTimeoutError::Disconnected) => {

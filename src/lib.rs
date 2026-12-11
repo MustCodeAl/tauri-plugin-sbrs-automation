@@ -28,7 +28,7 @@
 //! port, no listener and no automation gate.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -73,7 +73,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 app: app.clone(),
                 pending,
             };
-            let addr = SocketAddr::from(([127, 0, 0, 1], settings.port));
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, settings.port));
             // A port in use is reported, not fatal: the app keeps running.
             // The debugging port is read once, here, from the launch settings
             // of this process. The environment is never asked, so a variable
@@ -239,9 +239,10 @@ impl<R: Runtime> Bridge for TauriBridge<R> {
         );
         if let Err(error) = window.eval(script.as_str()) {
             self.pending.forget(id);
-            return Err(WebDriverError::new(
-                "unknown error",
-                format!("could not reach the webview: {error}"),
+            return Err(WebDriverError::with_source(
+                webdriver::W3C_UNHANDLED_ERROR_CODE,
+                "could not reach the webview",
+                error,
             ));
         }
         let result = answer.recv_timeout(timeout);
@@ -258,8 +259,7 @@ impl<R: Runtime> Bridge for TauriBridge<R> {
         let window = self.driven_window()?;
         let native = Native::new(&window);
         let clock = SystemClock::new();
-        // Each command waits until the window has changed before it answers
-        // (see `window.rs`): Tauri only queues a change for the main thread.
+        // Wait for the window to settle because Tauri only queues changes for the main thread.
         match command {
             WindowCommand::Rect => window::current_rect(&native),
             WindowCommand::SetRect {

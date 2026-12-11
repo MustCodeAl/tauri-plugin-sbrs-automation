@@ -229,8 +229,7 @@ pub fn resolve_passphrase(
     keychain
         .write(&secret)
         .map_err(|error| PassphraseError::Keychain(error.0))?;
-    // Some stores accept a write and lose it. Reading it back now costs
-    // nothing, and finding out after the vault exists would cost the vault.
+    // Verify immediately because some OS keychains accept writes and silently drop them.
     let kept = keychain
         .read()
         .map_err(|error| PassphraseError::Keychain(error.0))?;
@@ -256,7 +255,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-            // Writing to a String cannot fail.
+            // Ignore result because formatting into a String is infallible.
             let _ = write!(out, "{byte:02x}");
             out
         })
@@ -412,10 +411,10 @@ mod tests {
 
     #[test]
     fn generated_passphrases_differ() {
-        let a = resolve_passphrase(None, &MemorySecretStore::empty(), false).unwrap();
-        let b = resolve_passphrase(None, &MemorySecretStore::empty(), false).unwrap();
+        let first = resolve_passphrase(None, &MemorySecretStore::empty(), false).unwrap();
+        let second = resolve_passphrase(None, &MemorySecretStore::empty(), false).unwrap();
 
-        assert_ne!(a.0.expose(), b.0.expose());
+        assert_ne!(first.0.expose(), second.0.expose());
     }
 
     #[test]
@@ -440,15 +439,12 @@ mod tests {
             resolve_passphrase(None, &keychain, true).unwrap_err(),
             PassphraseError::KeychainMissing
         );
-        // With no vault yet, a usable passphrase replaces it.
         let (passphrase, _) = resolve_passphrase(None, &keychain, false).unwrap();
         assert_eq!(passphrase.expose().len(), 64);
     }
 
     #[test]
     fn a_keychain_that_cannot_be_read_is_not_treated_as_empty() {
-        // Treating a failed read as "nothing stored" would generate a new
-        // passphrase and overwrite the one that opens the vault.
         let keychain = MemorySecretStore::failing(Fault::Read);
 
         let error = resolve_passphrase(None, &keychain, false).unwrap_err();

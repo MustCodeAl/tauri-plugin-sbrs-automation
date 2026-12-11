@@ -45,7 +45,7 @@ pub fn take<R: Runtime>(
     window
         .run_on_main_thread(move || {
             if let Err(error) = start(&target, area, sender.clone()) {
-                // The receiver may have given up already.
+                // Ignore send errors because the caller may have already timed out.
                 let _ = sender.send(Err(error));
             }
         })
@@ -91,7 +91,7 @@ fn start<R: Runtime>(
                 |error| format!("WebKit gave no snapshot: {}", error.localizedDescription()),
             ))),
         };
-        // The receiver may have given up already.
+        // Ignore send errors because the caller may have already timed out.
         let _ = sender.send(png);
     });
     // SAFETY: the configuration and the handler are valid, and WebKit calls

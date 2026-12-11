@@ -8,7 +8,7 @@ fn main() {
     } else {
         "./capabilities/*.json"
     };
-    // A custom pattern makes watching the folder our job.
+    // Emit rerun-if-changed because a custom capabilities pattern disables Tauri's default watcher.
     println!("cargo:rerun-if-changed=capabilities");
     let attributes = tauri_build::Attributes::new().capabilities_path_pattern(capabilities);
     if let Err(error) = tauri_build::try_build(attributes) {

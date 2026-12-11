@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use super::{ELEMENT_KEY, WebDriverError, invalid, milliseconds, unsupported};
 
+/// Highest mouse button index accepted by W3C pointer actions (0 = primary through 4 = fifth).
+const MAX_MOUSE_BUTTON: u64 = 4;
+
 /// One tick of an action sequence: the i-th action of every input source.
 #[derive(Debug, PartialEq)]
 pub(super) struct Tick {
@@ -104,8 +107,7 @@ fn step(id: &str, kind: &str, action: &Value) -> Result<Step, WebDriverError> {
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid(format!("an action of `{id}` needs a `type`")))?;
-    // Only a pause and a pointer move last; other actions may carry a
-    // duration (thirtyfour sends one on button actions), which is ignored.
+    // Ignore duration on non-pause/move actions because clients like thirtyfour attach it to button steps.
     let duration = match (subtype, action.get("duration")) {
         ("pause" | "pointerMove", Some(value)) if !value.is_null() => {
             milliseconds("duration", value)?
@@ -126,7 +128,7 @@ fn step(id: &str, kind: &str, action: &Value) -> Result<Step, WebDriverError> {
             let button = action
                 .get("button")
                 .and_then(Value::as_u64)
-                .filter(|button| *button <= 4)
+                .filter(|button| *button <= MAX_MOUSE_BUTTON)
                 .ok_or_else(|| invalid("`button` must be a mouse button from 0 to 4"))?;
             Some(json!({ "source": id, "type": subtype, "button": button }))
         }

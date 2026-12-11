@@ -59,7 +59,7 @@ pub fn spawn<B: Bridge + 'static>(
         .spawn(move || {
             for mut request in server.incoming_requests() {
                 let mut body = Vec::new();
-                // A body that cannot be read is answered as an empty one.
+                // Ignore read errors because unreadable bodies are handled as empty requests.
                 let _ = request.as_reader().take(MAX_BODY).read_to_end(&mut body);
                 let origin = request
                     .headers()
@@ -80,7 +80,7 @@ pub fn spawn<B: Bridge + 'static>(
                 {
                     reply = reply.with_header(header);
                 }
-                // The client may have gone away; nothing to do then.
+                // Ignore respond errors because the client may have disconnected before reading.
                 let _ = request.respond(reply);
             }
         })?;
@@ -144,8 +144,7 @@ mod tests {
 
     #[test]
     fn the_endpoint_url_ends_with_a_slash() {
-        // Clients join command paths (`session`, ...) to it as relative URLs,
-        // which would replace a last segment, the token, that has no slash.
+        // Trailing slash is required because WebDriver clients join command paths as relative URLs.
         let url = endpoint_url("127.0.0.1:4445".parse().unwrap(), "abc");
         assert_eq!(url, "http://127.0.0.1:4445/abc/");
     }
