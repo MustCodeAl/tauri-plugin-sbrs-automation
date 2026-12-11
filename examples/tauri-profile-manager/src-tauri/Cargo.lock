@@ -5573,8 +5573,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs"
-version = "0.16.0"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs#5f2323e66e1b5de1fb5e4a7672ca0edd9c3cea13"
+version = "0.16.1"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs#1081d09862c49a52efb833b4ae2c760e91c3e030"
 dependencies = [
  "anstream",
  "argon2",
@@ -5619,7 +5619,7 @@ dependencies = [
 [[package]]
 name = "seleniumbase-rs-plugin"
 version = "0.13.0"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-plugins?rev=674948e6d4936a63bc71196c3a7c13a493e8b95d#674948e6d4936a63bc71196c3a7c13a493e8b95d"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-plugins?rev=0787189fe6fcc45c810f2e2cf41cf0058b653647#0787189fe6fcc45c810f2e2cf41cf0058b653647"
 dependencies = [
  "async-trait",
  "serde",
@@ -5629,8 +5629,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs-stealth"
-version = "0.16.0"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#4fa2cb21a3c1291a95006beb2a7bbab2e6d690a7"
+version = "0.16.1"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#75101d917b71acb07f3fd602c6c78b3632b1ebc7"
 dependencies = [
  "base64 0.23.1",
  "jiff 0.2.46",
