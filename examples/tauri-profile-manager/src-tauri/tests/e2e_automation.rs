@@ -157,7 +157,6 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // Only the process this test started.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -199,12 +198,10 @@ async fn drive(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     assert_eq!(sb.title().await?, TITLE);
     sb.assert_text("Profile Manager", "h1").await?;
 
-    // A new vault starts with sample profiles; the list fills in after load.
     sb.wait_for_element_visible(CARD, 30).await?;
     let before = sb.find_elements(CARD).await?.len();
     assert!(before > 0, "the profile list is empty");
 
-    // A new WebDriver profile, through the dialog.
     sb.click("#open-create").await?;
     sb.type_text("#profile-name", "E2E Profile").await?;
     sb.type_text("#container-url", "http://localhost:4444")
@@ -215,18 +212,14 @@ async fn drive(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     sb.wait_for_text("E2E Profile", "#profile-list", 10).await?;
     wait_for_cards(sb, before + 1).await?;
 
-    // Typing in the search box leaves only the new profile.
     sb.type_text("#profile-search", "E2E").await?;
     wait_for_cards(sb, 1).await?;
     sb.assert_text("E2E Profile", CARD).await?;
 
-    // A new folder; the window sends it to the app's REST API.
     sb.type_text("#new-folder", "E2E Folder").await?;
     sb.click("#folder-form button[type='submit']").await?;
     sb.wait_for_text("E2E Folder", "#folder-list", 10).await?;
 
-    // The window's own rectangle (the page alone would say 0 x 0): at least
-    // the 800 x 600 of tauri.conf.json, and it can be resized.
     let (_, _, width, height) = sb.window_rect().await?;
     assert!(
         width >= 800 && height >= 600,
@@ -255,9 +248,6 @@ async fn drive(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
 /// readable, oldest first, until it is accepted or dismissed as the page was
 /// answered.
 async fn dialogs(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
-    // No answer set: the confirm is dismissed. Accepting it afterwards, the
-    // usual WebDriver order, is refused rather than reported as done; its
-    // text can be read until it is dismissed.
     sb.click("#e2e-confirm").await?;
     sb.wait_for_text("confirm false", "#e2e-answer", 10).await?;
     let refusal = sb
@@ -277,14 +267,11 @@ async fn dialogs(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
         "the dialog was dismissed, yet its text is still there"
     );
 
-    // Accepted before it opens: the confirm answers true.
     sb.accept_alert().await?;
     sb.click("#e2e-confirm").await?;
     sb.wait_for_text("confirm true", "#e2e-answer", 10).await?;
     sb.accept_alert().await?;
 
-    // An alert before the confirm leaves the answer to it, and the two are
-    // read and cleared in the order they opened.
     sb.accept_alert().await?;
     sb.click("#e2e-leave").await?;
     sb.wait_for_text("leave true", "#e2e-answer", 10).await?;
@@ -293,7 +280,6 @@ async fn dialogs(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     assert_eq!(sb.alert_text().await?, "Leave the page?");
     sb.accept_alert().await?;
 
-    // A prompt's text, sent and accepted before it opens.
     sb.type_alert_text("Ada").await?;
     sb.accept_alert().await?;
     sb.click("#e2e-prompt").await?;
@@ -301,7 +287,6 @@ async fn dialogs(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     assert_eq!(sb.alert_text().await?, "Your name?");
     sb.accept_alert().await?;
 
-    // And with nothing set, the prompt is dismissed.
     sb.click("#e2e-prompt").await?;
     sb.wait_for_text("prompt null", "#e2e-answer", 10).await?;
     sb.dismiss_alert().await?;
@@ -313,7 +298,6 @@ async fn dialogs(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
 async fn frames(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     sb.switch_to_frame("#e2e-frame").await?;
     sb.assert_text("Inside the frame", "#inside").await?;
-    // The script runs in the frame: its `document` is the frame's.
     let found = sb
         .execute_script(
             "document.getElementById('frame-alert').addEventListener('click', () => alert('From the frame'));
@@ -420,8 +404,7 @@ async fn screenshots(sb: &mut BaseCase) -> Result<(), Box<dyn Error>> {
     );
     eprintln!("screenshots: the page {page_width} x {page_height}, the button {width} x {height}");
 
-    // The far paragraph, out of view again, on a page that scrolls smoothly:
-    // its screenshot scrolls it into view at once and is cut where it shows.
+    // Reset scroll position so the element screenshot must scroll the far paragraph back into view.
     sb.execute_script("window.scrollTo({ top: 0, behavior: 'instant' });")
         .await?;
     let far = sb.find_element("#e2e-far").await?;
@@ -448,7 +431,7 @@ async fn the_profile_window_is_driven_over_webdriver() -> Result<(), Box<dyn Err
     );
     let home = tempfile::tempdir()?;
     let mut app = App::start(home.path())?;
-    // The first start derives the vault key, which takes a while in a debug build.
+    // Allow extra startup headroom because initial vault key derivation is slow in debug builds.
     app.wait_until_served(Duration::from_secs(120))?;
 
     let config = BrowserConfig::builder()

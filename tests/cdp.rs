@@ -25,7 +25,6 @@ fn cdp_discovery_uses_the_existing_authentication_guards() {
     for origin in ["https://example.com", "null", ""] {
         let refused = driver.handle("GET", "/cdp-test/cdp", Some(origin), b"");
         assert_eq!(refused.status, 403, "Origin {origin:?}");
-        // A web page learns nothing about the debugger.
         assert!(refused.body["value"]["cdpPort"].is_null());
         assert!(refused.body["value"]["cdpUrl"].is_null());
     }
@@ -58,8 +57,6 @@ fn discovery_advertises_the_port_only_while_a_debugger_answers_there() {
             "cdpUrl": format!("http://127.0.0.1:{port}"), "cdpState": "ready"
         } })
     );
-    // Nothing answers on this port, as before Chromium has started, or when
-    // another process took the port and this app's debugger never bound it.
     let driver = Driver::builder(Null, "cdp-test")
         .cdp_port(devtools::free_port())
         .build();
@@ -85,8 +82,7 @@ fn discovery_does_not_follow_a_listener_that_is_not_chromium() {
 #[cfg(feature = "cdp")]
 #[test]
 fn chromium_configuration_is_available_to_an_app() {
-    // The plugin's gate decides (see `tests/cdp_env.rs`, which sets it in a
-    // child process): skip when the environment of this run changes it.
+    // Skip when the environment overrides the gate because `tests/cdp_env.rs` covers those modes in isolation.
     if std::env::var_os("SBRS_AUTOMATION").is_some() || !cfg!(debug_assertions) {
         return;
     }
@@ -99,7 +95,6 @@ fn chromium_configuration_is_available_to_an_app() {
     assert!(args.contains(&"--remote-debugging-address=127.0.0.1".to_owned()));
     assert!(args.contains(&"--remote-debugging-port=9333".to_owned()));
     assert!(args.contains(&"--disable-blink-features=AutomationControlled".to_owned()));
-    // Site isolation of the app's own browser stays on.
     assert!(!args.iter().any(|arg| arg.contains("site-per-process")));
     assert!(!args.iter().any(|arg| arg.starts_with("--disable-features")));
 }

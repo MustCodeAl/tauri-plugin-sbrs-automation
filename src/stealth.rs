@@ -331,9 +331,7 @@ pub mod cef {
                 if let Some(session) = request.session_id {
                     message["sessionId"] = Value::String(session);
                 }
-                // Before sending: CEF may answer before `send` returns. An id
-                // whose result never comes (CEF drops a malformed message
-                // without one) stays until the channel is dropped.
+                // Insert before sending because CEF may deliver the response before `send` returns.
                 lock(&in_flight).insert(native, request.id);
                 send(message.to_string().as_bytes()).inspect_err(|_refused| {
                     lock(&in_flight).remove(&native);
@@ -704,7 +702,6 @@ mod tests {
         let cef = fake_cef();
         let observer = cef.observer.clone();
         let sent = Arc::clone(&cef.sent);
-        // The webview's side: answers everything, and loads at once.
         let agent = tokio::spawn(async move {
             let mut answered = 0;
             loop {
@@ -770,7 +767,6 @@ mod tests {
             .to_string();
 
         assert!(error.contains("the browser is gone"), "{error}");
-        // A late result for that id is not mistaken for anything.
         observer.method_result(5, true, b"{}");
     }
 

@@ -18,11 +18,26 @@ mod actions;
 /// identifier").
 pub const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 
+/// W3C WebDriver protocol error code for unexpected failures (HTTP 500).
+pub(crate) const W3C_UNHANDLED_ERROR_CODE: &str = "unknown error";
+
 /// How long an operation other than a script may take in the page.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a lookup waits before it looks again, under an implicit wait.
 const RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+const HTTP_OK: u16 = 200;
+const HTTP_BAD_REQUEST: u16 = 400;
+const HTTP_FORBIDDEN: u16 = 403;
+const HTTP_NOT_FOUND: u16 = 404;
+const HTTP_METHOD_NOT_ALLOWED: u16 = 405;
+const HTTP_INTERNAL_ERROR: u16 = 500;
+
+/// W3C default script execution timeout in milliseconds.
+const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 30_000;
+/// W3C default page load timeout in milliseconds.
+const DEFAULT_PAGE_LOAD_TIMEOUT_MS: u64 = 60_000;
 
 /// Runs one operation of the injected script in the webview, or asks the
 /// app's window.
@@ -190,16 +205,16 @@ impl WebDriverError {
             | "invalid selector"
             | "element not interactable"
             | "element click intercepted"
-            | "invalid element state" => 400,
+            | "invalid element state" => HTTP_BAD_REQUEST,
             "no such element"
             | "no such window"
             | "no such frame"
             | "no such alert"
             | "stale element reference"
             | "invalid session id"
-            | "unknown command" => 404,
-            "unknown method" => 405,
-            _ => 500,
+            | "unknown command" => HTTP_NOT_FOUND,
+            "unknown method" => HTTP_METHOD_NOT_ALLOWED,
+            _ => HTTP_INTERNAL_ERROR,
         }
     }
 }
@@ -229,7 +244,7 @@ pub struct Driver<B> {
 
 impl<B: std::fmt::Debug> std::fmt::Debug for Driver<B> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The token is a secret and is left out.
+        // Omit `token` so the shared secret is never leaked in logs or debug output.
         formatter
             .debug_struct("Driver")
             .field("bridge", &self.bridge)
@@ -308,7 +323,7 @@ impl<B: Bridge> Driver<B> {
     pub fn handle(&self, method: &str, url: &str, origin: Option<&str>, body: &[u8]) -> Response {
         let result = if origin.is_some() {
             Err(WebDriverError::new(
-                "unknown error",
+                W3C_UNHANDLED_ERROR_CODE,
                 "requests from web pages are refused",
             ))
         } else {
@@ -316,12 +331,12 @@ impl<B: Bridge> Driver<B> {
         };
         match result {
             Ok(value) => Response {
-                status: 200,
+                status: HTTP_OK,
                 body: json!({ "value": value }),
             },
             Err(error) => Response {
                 status: if origin.is_some() {
-                    403
+                    HTTP_FORBIDDEN
                 } else {
                     error.status()
                 },
@@ -349,9 +364,7 @@ impl<B: Bridge> Driver<B> {
             ("GET", ["status"]) => {
                 Ok(json!({ "ready": true, "message": "tauri-plugin-sbrs-automation is ready" }))
             }
-            // The token guards this route, which only names the port. The
-            // debugging socket on that port has no authentication of its
-            // own (see `crate::cdp`).
+            // Only expose the port behind the token route because the debugging socket itself has no auth.
             ("GET", ["cdp"]) => Ok(crate::cdp::discovery(self.cdp_port)),
             ("POST", ["session"]) => self.new_session(),
             ("DELETE", ["session", id]) => {
@@ -381,8 +394,7 @@ impl<B: Bridge> Driver<B> {
                 "the app's window did not load its page in time",
             )
         })?;
-        // A session starts in the top page, with no frame entered, no
-        // dialog answer and no key or button held from the last session.
+        // Reset page state so frame focus, dialog stubs, and held keys never leak across sessions.
         self.call("reset", json!({})).map_err(|error| {
             WebDriverError::new(
                 "session not created",
@@ -544,8 +556,7 @@ impl<B: Bridge> Driver<B> {
 
     fn window(&self, command: WindowCommand) -> Result<Value, WebDriverError> {
         let rect = self.bridge.window(command)?;
-        // W3C reports whole pixels, and clients read integers (thirtyfour's
-        // `Rect` holds `i64`), while a scale factor such as 1.5 gives fractions.
+        // Round to i64 because W3C WebDriver and clients like thirtyfour require whole-pixel integers.
         let whole = |value: f64| value.round() as i64;
         Ok(json!({
             "x": whole(rect.x),
@@ -614,7 +625,7 @@ impl<B: Bridge> Driver<B> {
     fn wait_until_loaded(&self, limit: Duration) -> Result<Value, WebDriverError> {
         let started = Instant::now();
         while started.elapsed() < limit {
-            // While a page unloads, a call can be lost: a short timeout, then again.
+            // Use a short poll timeout because calls can be dropped while a page unloads.
             if let Ok(state) = self
                 .bridge
                 .call("info", json!({ "what": "ready" }), POLL_TIMEOUT)
@@ -622,7 +633,7 @@ impl<B: Bridge> Driver<B> {
             {
                 return Ok(Value::Null);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(RETRY_PAUSE);
         }
         Err(WebDriverError::new(
             "timeout",
@@ -684,7 +695,7 @@ fn viewport_rect(value: &Value) -> Result<ViewportRect, WebDriverError> {
     let field = |key: &str| {
         value.get(key).and_then(Value::as_f64).ok_or_else(|| {
             WebDriverError::new(
-                "unknown error",
+                W3C_UNHANDLED_ERROR_CODE,
                 "the page gave no rectangle for the element",
             )
         })
@@ -718,8 +729,8 @@ struct Timeouts {
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
-            script: Some(30_000),
-            page_load: 60_000,
+            script: Some(DEFAULT_SCRIPT_TIMEOUT_MS),
+            page_load: DEFAULT_PAGE_LOAD_TIMEOUT_MS,
             implicit: 0,
         }
     }
@@ -797,15 +808,20 @@ fn strip_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
     after_slash.get(token.len()..)
 }
 
-/// Whether `a` and `b` hold the same bytes, looking at every byte whenever
+/// Whether `left` and `right` hold the same bytes, looking at every byte whenever
 /// the lengths agree: the differences are or-ed together instead of stopping
 /// at the first one. `black_box` keeps the compiler from turning the loop
 /// back into an early exit.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
         return false;
     }
-    let difference = a.iter().zip(b).fold(0u8, |sum, (x, y)| sum | (x ^ y));
+    let difference = left
+        .iter()
+        .zip(right)
+        .fold(0u8, |sum, (left_byte, right_byte)| {
+            sum | (left_byte ^ right_byte)
+        });
     std::hint::black_box(difference) == 0
 }
 
@@ -825,8 +841,6 @@ mod tests {
     fn the_token_comparison_looks_at_every_byte() {
         assert!(constant_time_eq(b"t0k3n", b"t0k3n"));
         assert!(constant_time_eq(b"", b""));
-        // A difference in the first, the middle or the last byte, or in the
-        // length, is a mismatch like any other.
         for other in [&b"X0k3n"[..], b"t0X3n", b"t0k3X", b"t0k3", b"t0k3nn", b""] {
             assert!(!constant_time_eq(b"t0k3n", other), "{other:?}");
         }
@@ -837,7 +851,6 @@ mod tests {
         assert_eq!(strip_token("/t0k/status", "t0k"), Some("/status"));
         assert_eq!(strip_token("/t0k", "t0k"), Some(""));
         assert_eq!(strip_token("/t0kX/status", "t0k"), Some("X/status"));
-        // A token with a multi-byte character is compared byte for byte.
         assert_eq!(strip_token("/t\u{f6}k/a", "t\u{f6}k"), Some("/a"));
         for path in [
             "",
@@ -855,7 +868,6 @@ mod tests {
 
     #[test]
     fn a_path_that_cuts_a_character_in_two_is_refused_not_a_panic() {
-        // Byte 3 of "/t0\u{e9}" lies inside the two bytes of the last character.
         let driver = Driver::new(Fake::default(), "t0k");
         for path in ["/t0\u{e9}", "/t\u{e9}k/status", "/\u{1f600}/status"] {
             assert_eq!(driver.handle("GET", path, None, b"").status, 404, "{path}");
@@ -944,7 +956,7 @@ mod tests {
 
         fn window(&self, command: WindowCommand) -> Result<WindowRect, WebDriverError> {
             self.windows.lock().unwrap().push(command);
-            // A scale factor such as 1.5 gives fractions.
+            // Return fractional pixels so tests verify rounding under non-integer display scaling (e.g. 1.5x).
             Ok(WindowRect {
                 x: 10.4,
                 y: 20.6,
@@ -966,8 +978,6 @@ mod tests {
 
     #[test]
     fn elements_are_named_with_the_w3c_web_element_identifier() {
-        // Clients read an element only under this key (W3C WebDriver, "web
-        // element identifier"); any other is not an element to them.
         assert_eq!(ELEMENT_KEY, "element-6066-11e4-a52e-4f735466cecf");
         let script = include_str!("bridge.ts");
         assert!(
@@ -1105,8 +1115,6 @@ mod tests {
                 .iter()
                 .all(|(op, args)| op == "info" && args == &json!({ "what": "ready" }))
         );
-        // Then the page forgets the last session's frame, dialog answers and
-        // pressed keys: a session starts in the top page.
         assert_eq!(calls[3], ("reset".to_owned(), json!({})));
     }
 
@@ -1132,12 +1140,10 @@ mod tests {
 
     #[test]
     fn the_window_rect_comes_from_the_native_window() {
-        // The page cannot tell: WKWebView reports outerWidth and outerHeight 0.
         let driver = Driver::new(Fake::default(), "t0k");
         let id = session(&driver);
         let url = |command: &str| format!("/t0k/session/{id}/window/{command}");
         let rect = driver.handle("GET", &url("rect"), None, b"");
-        // Whole pixels: W3C says integers, and clients read them as such.
         assert_eq!(
             rect.body["value"],
             json!({ "x": 10, "y": 21, "width": 800, "height": 601 })
@@ -1210,7 +1216,6 @@ mod tests {
             driver.handle("GET", &url, None, b"").body["value"],
             json!({ "script": null, "pageLoad": 7000, "implicit": 250 })
         );
-        // A key left out keeps its value.
         driver.handle("POST", &url, None, br#"{"script":5000}"#);
         assert_eq!(
             driver.handle("GET", &url, None, b"").body["value"],
@@ -1542,7 +1547,7 @@ mod tests {
                 "actions": [{ "type": "pointerDown", "button": 0 }] }),
             json!({ "id": "mouse", "type": "pointer", "actions": [{ "type": "pointerCancel" }] }),
         ] {
-            // A good source comes first: nothing runs when any is refused.
+            // Include a valid source first so the test verifies validation aborts the entire sequence.
             let body = json!({ "actions": [
                 { "id": "keyboard", "type": "key", "actions": [{ "type": "keyDown", "value": "a" }] },
                 source,
@@ -1648,7 +1653,6 @@ mod tests {
                 }),
             ]
         );
-        // The page scrolls the element into view and says where it is.
         assert_eq!(
             *driver.bridge.calls.lock().unwrap(),
             vec![("prop".to_owned(), json!({ "id": "e1", "what": "viewrect" }))]

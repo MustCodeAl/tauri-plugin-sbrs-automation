@@ -115,12 +115,15 @@ fn devtools_answers(port: u16, timeout: Duration) -> bool {
     is_devtools_version(&reply, port)
 }
 
+/// Standard HTTP header/body boundary (`CRLF CRLF`).
+const HTTP_HEADER_DELIMITER: &[u8] = b"\r\n\r\n";
+
 /// Where the head of an HTTP answer ends and its body begins.
 fn body_start(reply: &[u8]) -> Option<usize> {
     reply
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|end| end + 4)
+        .windows(HTTP_HEADER_DELIMITER.len())
+        .position(|window| window == HTTP_HEADER_DELIMITER)
+        .map(|end| end + HTTP_HEADER_DELIMITER.len())
 }
 
 /// Whether the head says how long the body is and the body is all there:
@@ -312,8 +315,7 @@ impl CdpStealthConfig {
     pub fn port(&self) -> Option<u16> {
         let port = self.resolve(crate::Settings::automation_enabled());
         if let Some(port) = port {
-            // The plugin reads this once, when it starts, and reports it on
-            // `GET /<token>/cdp`; nothing else tells it of a debugging port.
+            // Store once because the plugin only reads this process-local atomic at startup.
             ENABLED_PORT.store(port, Ordering::Relaxed);
         }
         port
@@ -340,8 +342,7 @@ impl CdpStealthConfig {
                 }
                 port
             }
-            // A port that an earlier call recorded is this process's own: it
-            // is held by the Chromium these arguments started, not by another.
+            // Accept a previously recorded port because it belongs to this process's own Chromium.
             Some(port) if enabled_port() == Some(port) || port_is_free(port) => Some(port),
             Some(port) => {
                 eprintln!(
@@ -399,21 +400,18 @@ impl CdpStealthConfig {
         let existing = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
             Ok(value) => value,
             Err(std::env::VarError::NotPresent) => String::new(),
-            // Text that is not Unicode can be neither checked nor extended
-            // without changing it.
+            // Bail out because non-Unicode values cannot be inspected or extended losslessly.
             Err(std::env::VarError::NotUnicode(_)) => return Vec::new(),
         };
-        // These switches can bypass or supersede the TCP endpoint. Refuse
-        // activation rather than advertising a different endpoint to clients.
+        // Bail out because reserved switches could hijack or bypass our loopback endpoint.
         if is_reserved(&existing) {
             return Vec::new();
         }
         let args = self.chromium_args();
-        // No arguments (the port asked for is in use): leave the environment as it is.
+        // Leave the environment untouched because no debugging port was activated.
         if args.is_empty() {
             return Vec::new();
         }
-        // No arguments (the port asked for is in use): leave the environment as it is.
 
         let additional = args
             .iter()
@@ -450,15 +448,13 @@ impl CdpStealthConfig {
 /// Why each remaining flag is safe inside an app:
 #[cfg(feature = "cdp")]
 const STEALTH_ARGS: [&str; 5] = [
-    // Blink only stops reporting `navigator.webdriver`; no security setting.
+    // Safe because Blink only stops reporting `navigator.webdriver`.
     "--disable-blink-features=AutomationControlled",
-    // These three keep timers and rendering running in a window that is in
-    // the background or hidden behind another one, so a test is not slowed
-    // down. They change scheduling only.
+    // Safe because these only disable background scheduling throttling in occluded test windows.
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
-    // No "resubmit the form?" dialog that a script cannot answer; UI only.
+    // Safe because it only suppresses form-resubmission prompts that scripts cannot dismiss.
     "--disable-prompt-on-repost",
 ];
 
@@ -495,11 +491,8 @@ fn is_reserved(text: &str) -> bool {
     // it splits the command line. So the text is lowered and unquoted, and the
     // names are searched anywhere in it rather than at its start.
     const RESERVED: [&str; 3] = [
-        // The debugging port, address, pipe and any other of its switches.
         "remote-debugging-",
-        // The origins that may open the debugging socket.
         "remote-allow-origins",
-        // WebView2's own channel for browser switches.
         "edge-webview-switches",
     ];
     if text.contains('\0') {
@@ -582,18 +575,12 @@ mod discovery_tests {
     #[test]
     fn a_listener_that_is_not_devtools_is_not_advertised() {
         let others = [
-            // Another HTTP server.
             devtools::serve_raw(|_| devtools::http("HTTP/1.1 200 OK", r#"{"hello":"world"}"#)),
-            // Chromium's answer, but not a success.
             devtools::serve_raw(|port| {
                 devtools::http("HTTP/1.1 404 Not Found", &devtools::version_body(port))
             }),
-            // Text that is not JSON.
             devtools::serve_raw(|_| devtools::http("HTTP/1.1 200 OK", "<html></html>")),
-            // Not HTTP at all.
             devtools::serve_raw(|_| "SSH-2.0-OpenSSH_9.0\r\n".to_owned()),
-            // A DevTools answer that names another port: a proxy, or a second
-            // browser behind this one.
             devtools::serve_raw(|port| {
                 devtools::http(
                     "HTTP/1.1 200 OK",
@@ -655,7 +642,6 @@ mod tests {
         let port = unset().resolve(true).unwrap();
         assert_ne!(port, 0);
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
-        // Another config, another call: the same port for the whole process.
         assert_eq!(unset().resolve(true), Some(port));
         assert_eq!(unset().resolve(false), None);
         assert!(
@@ -679,9 +665,6 @@ mod tests {
 
     #[test]
     fn a_port_that_is_taken_enables_nothing() {
-        // Another browser (or another instance of the app) already listens
-        // there: Chromium would fail to bind, and a client that followed the
-        // port would attach to that other browser.
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
         let config = CdpStealthConfig::builder()
@@ -754,10 +737,6 @@ mod tests {
 
     #[test]
     fn stealth_never_weakens_the_apps_own_browser() {
-        // Each of these turns off a protection of the browser the app ships:
-        // site isolation, the popup blocker, phishing detection, the update
-        // of component data, the encryption of stored cookies and passwords,
-        // and WebRTC's hiding of the local address.
         let args = CdpStealthConfig::builder()
             .stealth_args(true)
             .build()
@@ -824,16 +803,12 @@ mod tests {
             "--remote-debugging-address=0.0.0.0",
             "--remote-debugging-port=9999",
             "--remote-debugging-pipe",
-            // Chromium reads switch names without regard to case on Windows,
-            // and takes `/` and `-` as well as `--` there.
             "--REMOTE-DEBUGGING-PORT=9999",
             "--Remote-Debugging-Address=0.0.0.0",
             "/remote-debugging-port=9999",
             "-remote-debugging-pipe",
-            // The origins a debugging socket accepts.
             "--remote-allow-origins=*",
             "--REMOTE-ALLOW-ORIGINS=http://evil.example",
-            // Quotes are dropped when the command line is split.
             "--remote-debugging-\"port\"=9999",
             "--EDGE-WEBVIEW-SWITCHES=x",
         ] {

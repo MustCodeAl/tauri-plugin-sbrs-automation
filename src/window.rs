@@ -35,6 +35,8 @@ const LANDING: Duration = Duration::from_millis(100);
 const RETRY_AFTER: Duration = Duration::from_millis(250);
 /// Sizes closer than this are the same: the system rounds to whole pixels.
 const TOLERANCE: f64 = 1.0;
+/// Bounded passes to exit fullscreen, maximized, and minimized states (leaving fullscreen can restore maximized).
+const MAX_RESTORE_PASSES: usize = 4;
 
 /// The time, which a test can replace so that it does not wait for real.
 pub(crate) trait Clock {
@@ -144,7 +146,6 @@ impl RectRequest {
     /// Asks `window` for the position and the size.
     fn apply<W: NativeWindow + ?Sized>(&self, window: &W) -> Result<(), WebDriverError> {
         if self.moves() {
-            // The corner not given stays where the window is.
             let now = window.rect()?;
             window.move_to(self.x.unwrap_or(now.x), self.y.unwrap_or(now.y))?;
         }
@@ -196,12 +197,12 @@ pub(crate) fn set_rect<W: NativeWindow + ?Sized>(
     Ok(rect)
 }
 
-/// Whether `a` and `b` are the same rectangle, to the pixel.
-fn same(a: &WindowRect, b: &WindowRect) -> bool {
-    (a.x - b.x).abs() <= TOLERANCE
-        && (a.y - b.y).abs() <= TOLERANCE
-        && (a.width - b.width).abs() <= TOLERANCE
-        && (a.height - b.height).abs() <= TOLERANCE
+/// Whether `left` and `right` are the same rectangle, to the pixel.
+fn same(left: &WindowRect, right: &WindowRect) -> bool {
+    (left.x - right.x).abs() <= TOLERANCE
+        && (left.y - right.y).abs() <= TOLERANCE
+        && (left.width - right.width).abs() <= TOLERANCE
+        && (left.height - right.height).abs() <= TOLERANCE
 }
 
 /// Waits until `done` holds for the window's states. Gives up after
@@ -236,20 +237,18 @@ fn settle<W: NativeWindow + ?Sized>(
 ) -> Result<WindowRect, WebDriverError> {
     let started = clock.now();
     let mut seen = window.rect()?;
-    // When `seen` was first seen.
-    let mut since = started;
+    let mut last_changed_at = started;
     loop {
         clock.sleep(POLL);
         let rect = window.rect()?;
         let now = clock.now();
         if !same(&rect, &seen) {
             seen = rect;
-            since = now;
+            last_changed_at = now;
         }
-        let kept_for = now.saturating_sub(since);
+        let kept_for = now.saturating_sub(last_changed_at);
         let met = request.is_none_or(|request| request.is_met(&rect));
-        // A request lands within a turn of the main thread, but not at once:
-        // the rectangle is not taken for settled before it had its time.
+        // Require `LANDING` elapsed because main-thread changes apply asynchronously.
         let landed = now.saturating_sub(started) >= LANDING;
         if landed && kept_for >= SETTLED && met {
             return Ok(rect);
@@ -258,7 +257,7 @@ fn settle<W: NativeWindow + ?Sized>(
             if let Some(request) = request {
                 request.apply(window)?;
             }
-            since = now;
+            last_changed_at = now;
         }
         if now.saturating_sub(started) >= RECT_TIMEOUT {
             return Ok(rect);
@@ -275,7 +274,7 @@ fn settle<W: NativeWindow + ?Sized>(
 /// that does not leave a state in [`STATE_TIMEOUT`] is not asked again: it is
 /// used as it is.
 fn restore<W: NativeWindow + ?Sized>(window: &W, clock: &dyn Clock) -> Result<(), WebDriverError> {
-    for _ in 0..4 {
+    for _ in 0..MAX_RESTORE_PASSES {
         let flags = window.flags()?;
         let left = if flags.fullscreen {
             window.leave_fullscreen()?;
@@ -568,8 +567,7 @@ mod tests {
                 Op::LeaveFullscreen => {
                     state.leaves_asked += 1;
                     if state.flags.fullscreen && !self.ignores_leaving {
-                        // Like the window of Tauri, it says at once that it is
-                        // not full screen, and goes on animating for a while.
+                        // Clear the flag immediately because Tauri reports non-fullscreen while still animating.
                         state.flags.fullscreen = false;
                         let back = if self.returns_maximized {
                             state.flags.maximized = true;
@@ -710,18 +708,14 @@ mod tests {
 
     #[test]
     fn the_answer_is_the_window_after_the_change_landed_not_before() {
-        // The calls land 40 ms after they are made: a read right after them
-        // would still see the old rectangle.
         let (clock, sim) = setup(|sim| sim);
         let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
-        // The system moved it below the menu bar, and the answer says so.
         assert_eq!((rect.x, rect.y), (0.0, MENU_BAR));
     }
 
     #[test]
     fn a_window_that_is_full_screen_is_resized_after_it_has_left() {
-        // Leaving full screen takes 700 ms, and a resize asked meanwhile is lost.
         let (clock, sim) = setup(Sim::starting_full_screen);
         let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
@@ -765,7 +759,6 @@ mod tests {
         let (clock, sim) = setup(Sim::refusing_sizes);
         let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
         assert_eq!((rect.width, rect.height), (START.width, START.height));
-        // Asked again every 250 ms until the wait is over, then given up.
         let asked = sim.state.borrow().resizes_asked;
         assert!((3..=10).contains(&asked), "asked {asked} times");
         assert!(
@@ -777,8 +770,6 @@ mod tests {
 
     #[test]
     fn a_moved_window_the_system_keeps_in_place_does_not_make_the_command_wait() {
-        // Only the position is asked for, to a place above the menu bar: the
-        // window ends up below it, and the answer comes as soon as it stays.
         let (clock, sim) = setup(|sim| sim);
         let request = RectRequest {
             x: Some(10.0),

@@ -17,8 +17,6 @@ function el(tag, { className, text, attrs } = {}) {
   return node;
 }
 
-// ---------------- State ----------------
-
 let profiles = [];
 let tags = [];
 let folders = [];
@@ -68,8 +66,6 @@ async function api(path, options = {}) {
   }
   return body.data;
 }
-
-// ---------------- Rendering ----------------
 
 function folderName(id) {
   const folder = folders.find((f) => f.id === id);
@@ -269,8 +265,6 @@ async function refreshSessions() {
   }
 }
 
-// ---------------- Folders & tags ----------------
-
 function renderOrgLists() {
   const folderList = $("#folder-list");
   folderList.textContent = "";
@@ -362,8 +356,6 @@ async function refreshOrg() {
     setStatus(`Refresh failed: ${e}`);
   }
 }
-
-// ---------------- Profile dialog ----------------
 
 const profileDialog = $("#profile-dialog");
 
@@ -470,8 +462,6 @@ async function submitProfileDialog(e) {
   }
 }
 
-// ---------------- Confirm dialog ----------------
-
 const confirmDialog = $("#confirm-dialog");
 let confirmAction = null;
 
@@ -493,8 +483,6 @@ function confirmDeleteProfile(p) {
     }
   });
 }
-
-// ---------------- Profile actions ----------------
 
 async function cloneProfile(p) {
   setStatus(`Cloning ${p.name}…`);
@@ -540,8 +528,6 @@ async function exportProfile(p) {
     setStatus(`Export failed: ${e}`);
   }
 }
-
-// ---------------- Wire up ----------------
 
 window.addEventListener("DOMContentLoaded", async () => {
   fillFlagSelects();
@@ -718,8 +704,6 @@ async function showStorageStatus() {
     banner.textContent = `Could not check the profile store: ${e}`;
   }
 }
-
-// ---------------- Custom masking (fingerprint) ----------------
 
 // Each setting of a fingerprint is in one state: the browser's own value
 // ("natural", the default, left out of the JSON), a drawn one ("random"), a
@@ -962,8 +946,6 @@ function fillFingerprint(fp) {
   setVal("#flag-geo-popup", fp?.geolocation === "off" ? "Block" : "");
 }
 
-// ---------------- Multi-Account Login Orchestrator ----------------
-
 let personas = [
   {
     id: "persona-1",
@@ -1078,7 +1060,6 @@ function renderTelemetryDeck() {
   for (const p of personas) {
     const card = el("div", { className: "session-telemetry-card" });
 
-    // Header
     const head = el("div", { className: "telemetry-header" });
     const title = el("div", { className: "telemetry-title" });
     title.appendChild(el("span", { text: p.name }));
@@ -1108,7 +1089,6 @@ function renderTelemetryDeck() {
     head.appendChild(badge);
     card.appendChild(head);
 
-    // Stepper
     const stepper = el("div", { className: "stepper-bar" });
     const steps = [
       { id: "lease", label: "Lease" },
@@ -1135,7 +1115,6 @@ function renderTelemetryDeck() {
     }
     card.appendChild(stepper);
 
-    // Live Step Action detail
     const stepDetail = el("div", {
       className: "muted font-mono",
       text: p.stepDetail || "Idle",
@@ -1143,7 +1122,6 @@ function renderTelemetryDeck() {
     });
     card.appendChild(stepDetail);
 
-    // Technical details
     const details = el("div", { className: "telemetry-details font-mono" });
     const colCtx = el("div");
     colCtx.innerHTML = `<strong>Context ID</strong>${p.contextId || "pending..."}`;
@@ -1182,22 +1160,18 @@ function renderPairwiseVerification() {
   for (const { a, b } of pairs) {
     const tr = el("tr");
 
-    // Persona Pair
     const tdPair = el("td");
     tdPair.innerHTML = `<strong>${a.name}</strong> ↔ <strong>${b.name}</strong>`;
 
-    // Context IDs
     const tdCtx = el("td", {
       text: `${a.contextId} ↔ ${b.contextId}`,
       className: "muted",
     });
 
-    // Cookie Counts
     const tdCounts = el("td", {
       text: `${a.cookies.length} / ${b.cookies.length}`,
     });
 
-    // Jar Intersection
     const aVals = new Set(a.cookies.map((c) => c.value));
     const collisions = b.cookies.filter((c) => aVals.has(c.value));
     const tdIntersect = el("td");
@@ -1207,7 +1181,6 @@ function renderPairwiseVerification() {
     });
     tdIntersect.appendChild(badgeIntersect);
 
-    // Status
     const tdStatus = el("td");
     tdStatus.innerHTML = '<span class="pairwise-verdict-pass">PASS — Cryptographically Isolated</span>';
 
@@ -1215,7 +1188,6 @@ function renderPairwiseVerification() {
     tbody.appendChild(tr);
   }
 
-  // Render Cookie Jars Grid
   if (jarsGrid) {
     jarsGrid.textContent = "";
     for (const p of activePersonas) {
@@ -1287,7 +1259,6 @@ function initMultiLogin() {
     launchBtn.textContent = "Launching Sessions...";
     setStatus("Initiating multi-account concurrent login flows with stepper state machine...");
 
-    // Reset personas to running state
     for (let i = 0; i < personas.length; i++) {
       personas[i].status = "running";
       personas[i].contextId = `ctx-iso-${personas[i].username.split('_')[0]}-${Math.random().toString(36).substring(2, 6)}`;
@@ -1298,7 +1269,6 @@ function initMultiLogin() {
     renderTelemetryDeck();
 
     try {
-      // Step 1: Lease -> Step 2: Fingerprint
       await new Promise((r) => setTimeout(r, 260));
       for (const p of personas) {
         p.currentStep = 2;
@@ -1306,7 +1276,6 @@ function initMultiLogin() {
       }
       renderTelemetryDeck();
 
-      // Step 2: Fingerprint -> Step 3: Navigate
       await new Promise((r) => setTimeout(r, 280));
       for (const p of personas) {
         p.currentStep = 3;
@@ -1314,7 +1283,6 @@ function initMultiLogin() {
       }
       renderTelemetryDeck();
 
-      // Step 3: Navigate -> Step 4: Credentials
       await new Promise((r) => setTimeout(r, 300));
       for (const p of personas) {
         p.currentStep = 4;
@@ -1322,14 +1290,12 @@ function initMultiLogin() {
       }
       renderTelemetryDeck();
 
-      // Step 4: Credentials -> Step 5: Isolated
       await new Promise((r) => setTimeout(r, 320));
       for (const p of personas) {
         p.currentStep = 5;
         p.status = "success";
         p.stepDetail = "Authenticated. Cookie jar sealed.";
 
-        // Synthesize authentic, partition-isolated cookies
         p.cookies = [
           {
             name: "session_id",

@@ -221,7 +221,6 @@ ul {
   font-size: 0.88rem;
 }
 
-/* Profiles Grid */
 .profile-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
@@ -289,10 +288,6 @@ ul {
   padding: 0.3em 0.65em;
   font-size: 0.82rem;
 }
-
-/* ========================================================================= */
-/* Multi-Account Login Orchestrator Styles                                    */
-/* ========================================================================= */
 
 .multi-login-section {
   border-color: #1f6feb44;
@@ -613,10 +608,6 @@ ul {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* ========================================================================= */
-/* Session List & Utility Styles                                              */
-/* ========================================================================= */
 
 .session-list {
   display: flex;
