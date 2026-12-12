@@ -33,8 +33,8 @@ serde_json = "1"
 tiny_http = "0.12"
 # Feature `stealth` only. Plain git URLs so Cargo unifies `seleniumbase-rs` across
 # the plugin, `seleniumbase-rs-stealth`, and any app that depends on them.
-seleniumbase-rs = { version = "0.16.1", git = "https://github.com/MustCodeAl/seleniumbase-rs", default-features = false, optional = true }
-seleniumbase-rs-stealth = { version = "0.16.1", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", default-features = false, features = ["client"], optional = true }
+seleniumbase-rs = { version = "0.16.5", git = "https://github.com/MustCodeAl/seleniumbase-rs", default-features = false, optional = true }
+seleniumbase-rs-stealth = { version = "0.16.5", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", default-features = false, features = ["client"], optional = true }
 
 [build-dependencies]
 tauri-plugin = { version = "=3.0.0-alpha.4", features = ["build"] }
