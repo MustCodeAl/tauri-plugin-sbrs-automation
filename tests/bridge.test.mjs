@@ -503,3 +503,93 @@ test('releasing the actions succeeds when the frame entered has gone, and forget
   assert.equal(await page.run('release', {}), null);
   assert.equal(page.seen('keyup').length, before);
 });
+
+test('element references reuse ids in O(1), report stale when detached, and no such element when unknown', async () => {
+  const page = new Page();
+  const button = page.add('button', { id: 'save' });
+  const firstId = await page.ref(button);
+  const secondId = await page.ref(button);
+  assert.equal(firstId, secondId);
+  await refused(page.run('click', { id: 'e999-unknown' }), 'no such element');
+  button.isConnected = false;
+  await refused(page.run('click', { id: firstId }), 'stale element reference');
+});
+
+test('single-element find uses fast paths for tag name, link text, and xpath', async () => {
+  const page = new Page();
+  const firstLink = page.add('a', { id: 'first' });
+  firstLink.innerText = '  Docs  ';
+  const secondLink = page.add('a', { id: 'second' });
+  let secondInnerTextReads = 0;
+  Object.defineProperty(secondLink, 'innerText', {
+    get() {
+      secondInnerTextReads += 1;
+      return 'More Docs';
+    },
+  });
+
+  const tagSingle = await page.run('find', { using: 'tag name', value: 'a', all: false });
+  assert.equal(tagSingle[KEY], await page.ref(firstLink));
+  const tagAll = await page.run('find', { using: 'tag name', value: 'a', all: true });
+  assert.equal(tagAll.length, 2);
+
+  const exactSingle = await page.run('find', { using: 'link text', value: 'Docs', all: false });
+  assert.equal(exactSingle[KEY], await page.ref(firstLink));
+  assert.equal(secondInnerTextReads, 0, 'single link text lookup stops before reading later links');
+
+  const partialSingle = await page.run('find', { using: 'partial link text', value: 'Doc', all: false });
+  assert.equal(partialSingle[KEY], await page.ref(firstLink));
+  assert.equal(secondInnerTextReads, 0, 'single partial link text lookup stops before reading later links');
+
+  const partialAll = await page.run('find', { using: 'partial link text', value: 'Doc', all: true });
+  assert.equal(partialAll.length, 2);
+  assert.equal(secondInnerTextReads, 1);
+
+  const xpathTypes = [];
+  page.document.evaluate = (_expr, _root, _ns, type) => {
+    xpathTypes.push(type);
+    if (type === 9) return { singleNodeValue: firstLink };
+    return { snapshotLength: 2, snapshotItem: (i) => [firstLink, secondLink][i] };
+  };
+  const xpathSingle = await page.run('find', { using: 'xpath', value: '//a', all: false });
+  assert.equal(xpathSingle[KEY], await page.ref(firstLink));
+  const xpathAll = await page.run('find', { using: 'xpath', value: '//a', all: true });
+  assert.equal(xpathAll.length, 2);
+  assert.deepEqual(xpathTypes, [9, 7]);
+});
+
+test('hookFrames skips known cross-origin frames without re-throwing and hooks navigated same-origin frames', async () => {
+  const page = new Page();
+  let crossOriginProbes = 0;
+  const crossOrigin = {
+    length: 0,
+    get document() {
+      crossOriginProbes += 1;
+      const err = new Error('Blocked a frame with origin');
+      err.name = 'SecurityError';
+      throw err;
+    },
+  };
+  const sameOrigin1 = { length: 0, document: {}, alert: () => {}, confirm: () => false, prompt: () => null };
+  page.window[0] = crossOrigin;
+  page.window[1] = sameOrigin1;
+  page.window.length = 2;
+
+  await page.run('info', { what: 'title' });
+  await page.run('info', { what: 'title' });
+  await page.run('info', { what: 'title' });
+  assert.equal(crossOriginProbes, 1, 'cross-origin frame is probed only once');
+
+  sameOrigin1.alert('frame one');
+  assert.equal(await page.dialog('text'), 'frame one');
+  await page.dialog('accept');
+
+  // Simulate the same-origin iframe navigating to a fresh document/window.
+  const sameOrigin2 = { length: 0, document: {}, alert: () => {}, confirm: () => false, prompt: () => null };
+  page.window[1] = sameOrigin2;
+  await page.run('info', { what: 'title' });
+  assert.equal(crossOriginProbes, 1);
+  sameOrigin2.alert('frame two');
+  assert.equal(await page.dialog('text'), 'frame two');
+  await page.dialog('accept');
+});

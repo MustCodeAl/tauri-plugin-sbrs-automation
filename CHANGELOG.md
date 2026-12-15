@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.1] - 2026-12-15
+
+### Changed
+
+- **Performance optimizations (`src/bridge.ts`, `src/bridge.js`, `src/screenshot.rs`, `src/cdp.rs`, `src/lib.rs`, `src/stealth.rs`, `src/webdriver.rs`)**:
+  - Replaced O(N) element registry scans in `bridge.ts` with a `WeakMap` + `WeakRef` index, added single-element fast paths for `#id` and first-match `find()`, and switched `hookFrames` tracking to `WeakSet`.
+  - Moved macOS Retina PNG screenshot encoding in `src/screenshot.rs` off the AppKit main thread onto a worker thread.
+  - Enabled `TCP_NODELAY` and O(1) `Content-Length` handling in `src/cdp.rs`, added a direct `get_webview_window("main")` fast path in `src/lib.rs`, serialized `src/stealth.rs` payloads directly via `serde_json::to_writer`, and ramped WebDriver wait polling in `src/webdriver.rs` from `5 ms` to `50 ms`.
+- **Sync with `seleniumbase-rs` `0.17.1` and `seleniumbase-rs-stealth` `0.17.1` (`Cargo.toml`, `examples/tauri-profile-manager`, `.gitlab-ci.yml`)**: Updated `seleniumbase-rs` and `seleniumbase-rs-stealth` dependencies and lockfiles to `0.17.1`, bumped CI `mbx` to `v2.1.0`, and gave `gate` its own cache key so clippy uploads do not overwrite `test`'s codegen cache.
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed

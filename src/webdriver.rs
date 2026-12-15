@@ -24,8 +24,20 @@ pub(crate) const W3C_UNHANDLED_ERROR_CODE: &str = "unknown error";
 /// How long an operation other than a script may take in the page.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a lookup waits before it looks again, under an implicit wait.
-const RETRY_PAUSE: Duration = Duration::from_millis(50);
+/// Adaptive retry delays for polling loops (`find` implicit wait and page load wait).
+const RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+];
+
+/// Returns the retry pause for `attempt`, clamped so polling does not oversleep
+/// past `remaining`.
+fn retry_pause(attempt: usize, remaining: Duration) -> Duration {
+    let index = attempt.min(RETRY_BACKOFF.len() - 1);
+    RETRY_BACKOFF[index].min(remaining)
+}
 
 const HTTP_OK: u16 = 200;
 const HTTP_BAD_REQUEST: u16 = 400;
@@ -605,6 +617,7 @@ impl<B: Bridge> Driver<B> {
         let args = json!({ "using": text(body, "using")?, "value": text(body, "value")?, "root": root, "all": all });
         let started = Instant::now();
         let wait = Duration::from_millis(self.timeouts().implicit);
+        let mut attempt = 0usize;
         loop {
             let found = self.call("find", args.clone());
             let nothing = match &found {
@@ -612,10 +625,12 @@ impl<B: Bridge> Driver<B> {
                 Ok(Value::Array(list)) => list.is_empty(),
                 Ok(_) => false,
             };
-            if !nothing || started.elapsed() >= wait {
+            let remaining = wait.saturating_sub(started.elapsed());
+            if !nothing || remaining.is_zero() {
                 return found;
             }
-            std::thread::sleep(RETRY_PAUSE);
+            std::thread::sleep(retry_pause(attempt, remaining));
+            attempt = attempt.saturating_add(1);
         }
     }
 
@@ -624,6 +639,7 @@ impl<B: Bridge> Driver<B> {
     /// old page's `complete` is never taken for the new one.
     fn wait_until_loaded(&self, limit: Duration) -> Result<Value, WebDriverError> {
         let started = Instant::now();
+        let mut attempt = 0usize;
         while started.elapsed() < limit {
             // Use a short poll timeout because calls can be dropped while a page unloads.
             if let Ok(state) = self
@@ -633,7 +649,12 @@ impl<B: Bridge> Driver<B> {
             {
                 return Ok(Value::Null);
             }
-            std::thread::sleep(RETRY_PAUSE);
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(retry_pause(attempt, remaining));
+            attempt = attempt.saturating_add(1);
         }
         Err(WebDriverError::new(
             "timeout",
@@ -1656,6 +1677,20 @@ mod tests {
         assert_eq!(
             *driver.bridge.calls.lock().unwrap(),
             vec![("prop".to_owned(), json!({ "id": "e1", "what": "viewrect" }))]
+        );
+    }
+
+    #[test]
+    fn retry_pause_backs_off_and_clamps_to_remaining_budget() {
+        let generous = Duration::from_secs(1);
+        assert_eq!(retry_pause(0, generous), Duration::from_millis(5));
+        assert_eq!(retry_pause(1, generous), Duration::from_millis(10));
+        assert_eq!(retry_pause(2, generous), Duration::from_millis(25));
+        assert_eq!(retry_pause(3, generous), Duration::from_millis(50));
+        assert_eq!(retry_pause(9, generous), Duration::from_millis(50));
+        assert_eq!(
+            retry_pause(3, Duration::from_millis(7)),
+            Duration::from_millis(7)
         );
     }
 }

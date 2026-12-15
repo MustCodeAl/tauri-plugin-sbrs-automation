@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSImage, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSDictionary, NSError};
+use objc2_foundation::{NSData, NSDictionary, NSError};
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 use tauri::{Manager, Runtime, WebviewWindow};
 
@@ -26,8 +26,8 @@ use crate::webdriver::{ViewportRect, WebDriverError};
 /// How long WebKit may take to draw a snapshot.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A PNG, or why there is none.
-type Png = Result<Vec<u8>, WebDriverError>;
+/// Raw TIFF bytes from the main thread, or why there are none.
+type RawSnapshot = Result<Vec<u8>, WebDriverError>;
 
 /// Takes a PNG snapshot of the window's web view, or of `area` of it, and
 /// returns it base64-encoded.
@@ -40,7 +40,7 @@ pub fn take<R: Runtime>(
     window: &WebviewWindow<R>,
     area: Option<ViewportRect>,
 ) -> Result<String, WebDriverError> {
-    let (sender, answer) = mpsc::channel::<Png>();
+    let (sender, answer) = mpsc::channel::<RawSnapshot>();
     let target = window.clone();
     window
         .run_on_main_thread(move || {
@@ -50,18 +50,19 @@ pub fn take<R: Runtime>(
             }
         })
         .map_err(|error| failed_with("cannot reach the main thread", error))?;
-    let png = answer.recv_timeout(SNAPSHOT_TIMEOUT).map_err(|_| {
+    let tiff = answer.recv_timeout(SNAPSHOT_TIMEOUT).map_err(|_| {
         WebDriverError::new("timeout", "the web view did not draw a snapshot in time")
     })??;
+    let png = encode_png(&tiff)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
-/// Asks the web view for a snapshot; the PNG, or the error, goes to
+/// Asks the web view for a snapshot; its raw TIFF bytes, or the error, go to
 /// `sender`. Runs on the main thread.
 fn start<R: Runtime>(
     window: &WebviewWindow<R>,
     area: Option<ViewportRect>,
-    sender: mpsc::Sender<Png>,
+    sender: mpsc::Sender<RawSnapshot>,
 ) -> Result<(), WebDriverError> {
     let main_thread = MainThreadMarker::new().ok_or_else(|| failed("not on the main thread"))?;
     let content = window
@@ -88,15 +89,15 @@ fn start<R: Runtime>(
         // SAFETY: WebKit passes a null or valid `NSError` pointer for the
         // duration of this completion callback.
         let error = unsafe { error.as_ref() };
-        let png = match image {
-            Some(image) => encode(image),
+        let tiff = match image {
+            Some(image) => extract_tiff(image),
             None => Err(failed(error.map_or_else(
                 || "WebKit gave no snapshot".to_owned(),
                 |error| format!("WebKit gave no snapshot: {}", error.localizedDescription()),
             ))),
         };
         // Ignore send errors because the caller may have already timed out.
-        let _ = sender.send(png);
+        let _ = sender.send(tiff);
     });
     // SAFETY: the configuration and the handler are valid, and WebKit calls
     // the handler once, on the main thread.
@@ -125,20 +126,30 @@ fn find_webview(view: &NSView) -> Option<Retained<WKWebView>> {
     (0..subviews.count()).find_map(|index| find_webview(&subviews.objectAtIndex(index)))
 }
 
-/// The snapshot as PNG bytes.
-fn encode(image: &NSImage) -> Png {
+/// Extracts raw TIFF bytes from the snapshot on the main thread so PNG
+/// compression does not block the AppKit UI loop.
+fn extract_tiff(image: &NSImage) -> RawSnapshot {
     let tiff = image
         .TIFFRepresentation()
         .ok_or_else(|| failed("the snapshot has no bitmap"))?;
-    let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)
-        .ok_or_else(|| failed("the snapshot's bitmap cannot be read"))?;
-    let properties = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
-    // SAFETY: an empty dictionary is a valid set of PNG properties.
-    let png = unsafe {
-        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
-    }
-    .ok_or_else(|| failed("the snapshot cannot be encoded as PNG"))?;
-    Ok(png.to_vec())
+    Ok(tiff.to_vec())
+}
+
+/// Encodes raw TIFF snapshot bytes as PNG off the main thread.
+fn encode_png(tiff: &[u8]) -> Result<Vec<u8>, WebDriverError> {
+    // Drain Foundation/AppKit autoreleased temporaries because this worker thread has no run loop.
+    autoreleasepool(|_| {
+        let data = NSData::with_bytes(tiff);
+        let bitmap = NSBitmapImageRep::imageRepWithData(&data)
+            .ok_or_else(|| failed("the snapshot's bitmap cannot be read"))?;
+        let properties = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
+        // SAFETY: an empty dictionary is a valid set of PNG properties.
+        let png = unsafe {
+            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+        }
+        .ok_or_else(|| failed("the snapshot cannot be encoded as PNG"))?;
+        Ok(png.to_vec())
+    })
 }
 
 fn failed(message: impl Into<String>) -> WebDriverError {

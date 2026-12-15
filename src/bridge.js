@@ -1,4 +1,4 @@
-// Generated from src/bridge.ts (sha256: 1a1b8df9d803d27beb05b1b968857210a03012278489777c5d6deeb9b9aab32c); edit bridge.ts and run "bun run bridge".
+// Generated from src/bridge.ts (sha256: 2912bd80c65b380e8b936ae6d1bea917d4e1198020c150417559b1c076e1734a); edit bridge.ts and run "bun run bridge".
 (() => {
   // src/bridge.ts
   (() => {
@@ -7,7 +7,9 @@
       return;
     const KEY = "element-6066-11e4-a52e-4f735466cecf";
     const ENTER = "";
+    const hasWeakRef = typeof WeakRef === "function";
     const elements = new Map;
+    const elementIds = new WeakMap;
     let next = 0;
     let leaving = false;
     let frames = [];
@@ -27,19 +29,22 @@
     const isWindow = (value) => value !== null && typeof value === "object" && value.window === value;
     const viewOf = (element) => element.ownerDocument?.defaultView || window;
     const ref = (element) => {
-      for (const [id, known] of elements)
-        if (known === element)
-          return id;
+      const existing = elementIds.get(element);
+      if (existing !== undefined)
+        return existing;
       const id = `e${++next}-${Math.random().toString(36).slice(2, 10)}`;
-      elements.set(id, element);
+      elementIds.set(element, id);
+      elements.set(id, hasWeakRef ? new WeakRef(element) : element);
       return id;
     };
     const get = (id) => {
-      const element = elements.get(id);
-      if (!element)
+      const entry = elements.get(id);
+      if (!entry)
         fail("no such element", `no element ${id} in this page`);
-      if (!element.isConnected)
+      const element = hasWeakRef ? entry.deref() : entry;
+      if (!element || !element.isConnected) {
         fail("stale element reference", `element ${id} is no longer in the page`);
+      }
       return element;
     };
     const wrap = (value) => {
@@ -101,16 +106,35 @@
             found = all ? [...root.querySelectorAll(value)] : [root.querySelector(value)];
             break;
           case "tag name":
-            found = [...root.getElementsByTagName(value)];
+            found = all ? [...root.getElementsByTagName(value)] : [root.getElementsByTagName(value)[0] ?? null];
             break;
           case "link text":
-          case "partial link text":
-            found = [...root.querySelectorAll("a")].filter((a) => using === "link text" ? a.innerText.trim() === value : a.innerText.includes(value));
+          case "partial link text": {
+            const exact = using === "link text";
+            const links = root.getElementsByTagName("a");
+            for (let i = 0;i < links.length; i += 1) {
+              const link = links[i];
+              if (!link)
+                continue;
+              const text = link.innerText;
+              if (exact ? text.trim() === value : text.includes(value)) {
+                found.push(link);
+                if (!all)
+                  break;
+              }
+            }
             break;
+          }
           case "xpath": {
-            const result = (root.ownerDocument || root).evaluate(value, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-            for (let i = 0;i < result.snapshotLength; i += 1)
-              found.push(result.snapshotItem(i));
+            const doc = root.ownerDocument || root;
+            if (!all) {
+              const result = doc.evaluate(value, root, null, XPathResult.FIRST_ORDERED_NODE_TYPE ?? 9, null);
+              found = [result.singleNodeValue];
+            } else {
+              const result = doc.evaluate(value, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE ?? 7, null);
+              for (let i = 0;i < result.snapshotLength; i += 1)
+                found.push(result.snapshotItem(i));
+            }
             break;
           }
           default:
@@ -208,6 +232,8 @@
       return fallback === undefined ? "" : String(fallback);
     };
     const HOOKED = Symbol("sbrs-automation dialogs");
+    const hookedDocs = new WeakSet;
+    const crossOriginFrames = new WeakSet;
     const hookDialogs = (win) => {
       try {
         if (win[HOOKED])
@@ -221,19 +247,31 @@
       } catch {}
     };
     const hookFrames = (win) => {
+      if (win.length === 0)
+        return;
       for (let index = 0;index < win.length; index += 1) {
         const child = win[index];
-        let reachable = false;
+        if (!child || crossOriginFrames.has(child))
+          continue;
+        let doc = null;
         try {
-          reachable = Boolean(child?.document);
-        } catch {}
-        if (child && reachable) {
-          hookDialogs(child);
-          hookFrames(child);
+          doc = child.document;
+        } catch {
+          crossOriginFrames.add(child);
+          continue;
+        }
+        if (doc) {
+          if (!hookedDocs.has(doc)) {
+            hookDialogs(child);
+            hookedDocs.add(doc);
+          }
+          if (child.length > 0)
+            hookFrames(child);
         }
       }
     };
     hookDialogs(window);
+    hookedDocs.add(document);
     const input = {
       keys: new Set,
       pointers: new Map,
@@ -684,11 +722,17 @@
             fail("no such frame", `frame ${index} is not an iframe or frame element`);
         }
         const entered = frame;
-        if (!frameDocument(entered)) {
+        const enteredDoc = frameDocument(entered);
+        if (!enteredDoc) {
           fail("no such frame", "the frame is cross-origin: only a frame of the same origin as the app's page can be entered, since the page script cannot reach into another origin");
         }
         frames.push(entered);
-        hookDialogs(entered.contentWindow);
+        const enteredWin = entered.contentWindow;
+        crossOriginFrames.delete(enteredWin);
+        if (!hookedDocs.has(enteredDoc)) {
+          hookDialogs(enteredWin);
+          hookedDocs.add(enteredDoc);
+        }
         return null;
       },
       input: ({ actions }) => {

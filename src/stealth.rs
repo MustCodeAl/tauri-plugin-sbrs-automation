@@ -301,11 +301,35 @@ pub mod cef {
 
     use super::{
         Arc, CdpInbox, CdpRequest, DevToolsChannel, HashMap, Mutex, OutcomeError, TransportError,
-        Value, event_params, json, lock, outcome,
+        event_params, lock, outcome,
     };
+
+    /// Initial byte capacity for a serialized DevTools command frame.
+    const INITIAL_MESSAGE_CAPACITY: usize = 128;
 
     /// CEF's request ids to the library's, for the commands in flight.
     type Ids = Arc<Mutex<HashMap<i32, u64>>>;
+
+    /// Serializes a CEF DevTools command directly into JSON bytes without
+    /// building an intermediate `serde_json::Value` tree.
+    pub(super) fn encode_message(
+        native: i32,
+        request: &CdpRequest,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        let mut bytes = Vec::with_capacity(INITIAL_MESSAGE_CAPACITY);
+        bytes.extend_from_slice(br#"{"id":"#);
+        serde_json::to_writer(&mut bytes, &native)?;
+        bytes.extend_from_slice(br#","method":"#);
+        serde_json::to_writer(&mut bytes, &request.method)?;
+        bytes.extend_from_slice(br#","params":"#);
+        serde_json::to_writer(&mut bytes, &request.params)?;
+        if let Some(session) = request.session_id.as_deref() {
+            bytes.extend_from_slice(br#","sessionId":"#);
+            serde_json::to_writer(&mut bytes, session)?;
+        }
+        bytes.push(b'}');
+        Ok(bytes)
+    }
 
     /// A [`DevToolsChannel`] to a CEF browser, and the [`Observer`] its
     /// DevTools callback feeds.
@@ -323,17 +347,10 @@ pub mod cef {
         let channel =
             DevToolsChannel::new(move |request: CdpRequest| -> Result<(), TransportError> {
                 let native = allocate_id()?;
-                let mut message = json!({
-                    "id": native,
-                    "method": request.method,
-                    "params": request.params,
-                });
-                if let Some(session) = request.session_id {
-                    message["sessionId"] = Value::String(session);
-                }
+                let encoded = encode_message(native, &request)?;
                 // Insert before sending because CEF may deliver the response before `send` returns.
                 lock(&in_flight).insert(native, request.id);
-                send(message.to_string().as_bytes()).inspect_err(|_refused| {
+                send(&encoded).inspect_err(|_refused| {
                     lock(&in_flight).remove(&native);
                 })
             });
@@ -901,5 +918,40 @@ mod tests {
             "expected Fetch.enable, saw {seen:?}"
         );
         drop(interception);
+    }
+
+    #[test]
+    fn cef_encode_message_omits_or_includes_session_id() {
+        let page_request = CdpRequest {
+            id: 1,
+            method: "Page.enable".to_owned(),
+            params: json!({ "flag": true }),
+            session_id: None,
+        };
+        let encoded_page = cef::encode_message(42, &page_request).unwrap();
+        let parsed_page: Value = serde_json::from_slice(&encoded_page).unwrap();
+        assert_eq!(
+            parsed_page,
+            json!({ "id": 42, "method": "Page.enable", "params": { "flag": true } })
+        );
+        assert!(parsed_page.get("sessionId").is_none());
+
+        let target_request = CdpRequest {
+            id: 2,
+            method: "Runtime.evaluate".to_owned(),
+            params: json!({ "expression": "1 + 1" }),
+            session_id: Some("S1".to_owned()),
+        };
+        let encoded_target = cef::encode_message(43, &target_request).unwrap();
+        let parsed_target: Value = serde_json::from_slice(&encoded_target).unwrap();
+        assert_eq!(
+            parsed_target,
+            json!({
+                "id": 43,
+                "method": "Runtime.evaluate",
+                "params": { "expression": "1 + 1" },
+                "sessionId": "S1",
+            })
+        );
     }
 }
