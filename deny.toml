@@ -1,4 +1,4 @@
-# cargo-deny configuration — supply-chain gate for tauri-plugin-sbrs-automation.
+# cargo-deny configuration: supply-chain gate for tauri-plugin-sbrs-automation.
 #
 # Modelled on the deny.toml of the core repository (seleniumbase-rs). Run locally with
 # `cargo deny check`. Every exception below has to be written down and reviewed rather than

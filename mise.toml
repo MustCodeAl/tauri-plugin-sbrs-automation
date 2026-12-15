@@ -6,6 +6,7 @@
 # Plain tool versions (no `[env]`, no `components` table) so mise needs no trust prompt.
 rust = "1.100"
 cargo-deny = "0.20"
+cargo-nextest = "0.9"
 bun = "latest"
 node = "lts"
 
@@ -13,19 +14,44 @@ node = "lts"
 description = "Formatting check"
 run = "cargo fmt --all -- --check"
 
+[tasks.fmt-fix]
+description = "Auto-format all Rust files"
+run = "cargo fmt --all"
+
 [tasks.lint]
 description = "Clippy with every feature (-D warnings)"
 env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0" }
 run = "cargo clippy --all-targets --all-features -- -D warnings"
 
+[tasks.nextest]
+description = "Nextest and doctests with every feature"
+env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", MBX_SCHEDULER_TESTS = "1" }
+run = [
+  "cargo nextest run --all-features --no-fail-fast",
+  "cargo test --all-features --doc",
+]
+
+[tasks.coverage]
+description = "Run test coverage with cargo-llvm-cov + cargo-nextest"
+env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", MBX_SCHEDULER_TESTS = "1" }
+run = "cargo llvm-cov nextest --all-features"
+
+[tasks.mutants]
+description = "Run mutation testing with cargo-mutants + cargo-nextest"
+env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", MBX_SCHEDULER_TESTS = "1" }
+run = "cargo mutants --test-tool=nextest --all-features"
+
 [tasks.test]
-description = "Tests with every feature"
-env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0" }
-run = "cargo test --all-features --no-fail-fast"
+description = "Tests with every feature (via nextest + doctests)"
+run = [{ task = "nextest" }]
 
 [tasks.check-ts]
 description = "The guest-js bindings type-check (tsc --noEmit through Bun)"
 run = ["bun install --frozen-lockfile", "bun run check"]
+
+[tasks.build-ts]
+description = "Build the guest-js TypeScript bindings through Bun"
+run = ["bun install --frozen-lockfile", "bun run build"]
 
 [tasks.doc]
 description = "Rustdoc with warnings as errors"
@@ -40,13 +66,30 @@ run = "cargo deny --all-features check"
 description = "RustSec advisories"
 run = "cargo audit"
 
+[tasks.deslopfy]
+description = "Run cargo-deslopfy static hygiene audit"
+run = "cargo deslopfy"
+
+[tasks.tokensave-sync]
+description = "Synchronize the local TokenSave code graph index"
+run = "tokensave sync"
+
 [tasks.gate]
-description = "fmt, lint, test, doc, check-ts and deny, one after the other"
+description = "fmt, lint, nextest + doctests, doc, check-ts, deny, and deslopfy, one after the other"
 run = [
   { task = "fmt" },
   { task = "lint" },
-  { task = "test" },
+  { task = "nextest" },
   { task = "doc" },
   { task = "check-ts" },
   { task = "deny" },
+  { task = "deslopfy" },
 ]
+
+[tasks.gate-release]
+description = "Full release gate for tauri-plugin-sbrs-automation"
+run = [{ task = "gate" }]
+
+[tasks.nextest-gate]
+description = "Alias for gate using cargo-nextest and cargo test --doc"
+run = [{ task = "gate" }]

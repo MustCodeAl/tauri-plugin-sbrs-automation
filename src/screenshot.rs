@@ -84,9 +84,13 @@ fn start<R: Runtime>(
     let handler = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
         // SAFETY: WebKit passes an image or an error, each null or valid for
         // the duration of the call.
-        let png = match unsafe { image.as_ref() } {
+        let image = unsafe { image.as_ref() };
+        // SAFETY: WebKit passes a null or valid `NSError` pointer for the
+        // duration of this completion callback.
+        let error = unsafe { error.as_ref() };
+        let png = match image {
             Some(image) => encode(image),
-            None => Err(failed(unsafe { error.as_ref() }.map_or_else(
+            None => Err(failed(error.map_or_else(
                 || "WebKit gave no snapshot".to_owned(),
                 |error| format!("WebKit gave no snapshot: {}", error.localizedDescription()),
             ))),
