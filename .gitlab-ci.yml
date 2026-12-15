@@ -50,7 +50,7 @@ variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
   MISE_VERSION: "v2026.12.0"
   MISE_INSTALL_PATH: /usr/local/bin/mise
-  MBX_VERSION: "v2.0.1"
+  MBX_VERSION: "v2.1.0"
 
 .rules_automatic:
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -126,6 +126,16 @@ gate:
   extends:
     - .rust
     - .mbx_cache
+  cache:
+    key: "mbx-gate-rust-${RUST_VERSION}"
+    fallback_keys:
+      - "mbx-rust-${RUST_VERSION}"
+    paths:
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+      - .mbx/
+    when: always
   rules:
     - !reference [.rules_automatic]
   timeout: 1h
