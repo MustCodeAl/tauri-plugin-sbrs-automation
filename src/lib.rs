@@ -214,10 +214,9 @@ struct TauriBridge<R: Runtime> {
 impl<R: Runtime> TauriBridge<R> {
     /// The window the endpoint drives: `main`, or else any.
     fn driven_window(&self) -> Result<WebviewWindow<R>, WebDriverError> {
-        let mut windows = self.app.webview_windows();
-        windows
-            .remove("main")
-            .or_else(|| windows.into_values().next())
+        self.app
+            .get_webview_window("main")
+            .or_else(|| self.app.webview_windows().into_values().next())
             .ok_or_else(|| WebDriverError::new("no such window", "the app has no window"))
     }
 }

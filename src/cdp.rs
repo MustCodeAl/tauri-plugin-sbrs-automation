@@ -91,6 +91,8 @@ fn devtools_answers(port: u16, timeout: Duration) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
         return false;
     };
+    // Disable Nagle's algorithm so the small loopback probe flushes immediately.
+    let _ = stream.set_nodelay(true);
     let request = format!(
         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
@@ -101,18 +103,33 @@ fn devtools_answers(port: u16, timeout: Duration) -> bool {
     }
     let mut reply = Vec::new();
     let mut chunk = [0u8; 2048];
-    while reply.len() < PROBE_LIMIT && !answer_is_complete(&reply) {
+    let mut header_end: Option<usize> = None;
+    let mut expected_len: Option<usize> = None;
+    while reply.len() < PROBE_LIMIT && !expected_len.is_some_and(|total| reply.len() >= total) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
             return false;
         }
+        let prev_len = reply.len();
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => reply.extend_from_slice(&chunk[..read]),
             Err(_) => return false,
         }
+        if header_end.is_none() {
+            let search_from = prev_len.saturating_sub(HTTP_HEADER_DELIMITER.len() - 1);
+            if let Some(rel_start) = body_start(&reply[search_from..]) {
+                let start = search_from + rel_start;
+                header_end = Some(start);
+                expected_len = parse_content_length(&reply[..start])
+                    .and_then(|length| start.checked_add(length));
+            }
+        }
     }
-    is_devtools_version(&reply, port)
+    let Some(start) = header_end else {
+        return false;
+    };
+    is_devtools_version(&reply, start, port)
 }
 
 /// Standard HTTP header/body boundary (`CRLF CRLF`).
@@ -126,26 +143,22 @@ fn body_start(reply: &[u8]) -> Option<usize> {
         .map(|end| end + HTTP_HEADER_DELIMITER.len())
 }
 
-/// Whether the head says how long the body is and the body is all there:
-/// then there is no need to wait for the connection to close.
-fn answer_is_complete(reply: &[u8]) -> bool {
-    let Some(start) = body_start(reply) else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&reply[..start]);
-    head.lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, length)| length.trim().parse::<usize>().ok())
-        .is_some_and(|length| reply.len() >= start + length)
+/// Extracts the `Content-Length` byte count from raw HTTP headers without
+/// allocating a `String`.
+fn parse_content_length(head: &[u8]) -> Option<usize> {
+    head.split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let colon = line.iter().position(|&byte| byte == b':')?;
+            let (name, rest) = line.split_at(colon);
+            Some((name.trim_ascii(), &rest[1..]))
+        })
+        .find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
+        .and_then(|(_, value)| std::str::from_utf8(value.trim_ascii()).ok()?.parse().ok())
 }
 
 /// Whether `reply` is the `200` answer of a Chromium DevTools endpoint that
 /// listens on `port`.
-fn is_devtools_version(reply: &[u8], port: u16) -> bool {
-    let Some(start) = body_start(reply) else {
-        return false;
-    };
+fn is_devtools_version(reply: &[u8], start: usize, port: u16) -> bool {
     let succeeded = reply.starts_with(b"HTTP/1.1 200") || reply.starts_with(b"HTTP/1.0 200");
     let Ok(version) = serde_json::from_slice::<serde_json::Value>(&reply[start..]) else {
         return false;
@@ -534,7 +547,7 @@ mod devtools;
 
 #[cfg(test)]
 mod discovery_tests {
-    use super::{devtools, discovery_with};
+    use super::{devtools, discovery_with, parse_content_length};
     use serde_json::{Value, json};
     use std::time::{Duration, Instant};
 
@@ -620,6 +633,23 @@ mod discovery_tests {
             answer("ready", Some(port))
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn content_length_is_parsed_case_insensitively_without_utf8_alloc() {
+        assert_eq!(
+            parse_content_length(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_content_length(b"HTTP/1.1 200 OK\r\ncontent-length:  128 \r\n\r\n"),
+            Some(128)
+        );
+        assert_eq!(parse_content_length(b"HTTP/1.1 200 OK\r\n\r\n"), None);
+        assert_eq!(
+            parse_content_length(b"HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n"),
+            None
+        );
     }
 }
 
