@@ -6,6 +6,7 @@
 # Plain tool versions (no `[env]`, no `components` table) so mise needs no trust prompt.
 rust = "1.100"
 cargo-deny = "0.20"
+cargo-nextest = "0.9"
 bun = "latest"
 node = "lts"
 
@@ -18,10 +19,17 @@ description = "Clippy with every feature (-D warnings)"
 env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0" }
 run = "cargo clippy --all-targets --all-features -- -D warnings"
 
-[tasks.test]
-description = "Tests with every feature"
+[tasks.nextest]
+description = "Nextest and doctests with every feature"
 env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0" }
-run = "cargo test --all-features --no-fail-fast"
+run = [
+  "cargo nextest run --all-features --no-fail-fast",
+  "cargo test --all-features --doc",
+]
+
+[tasks.test]
+description = "Tests with every feature (via nextest + doctests)"
+run = [{ task = "nextest" }]
 
 [tasks.check-ts]
 description = "The guest-js bindings type-check (tsc --noEmit through Bun)"
@@ -41,12 +49,16 @@ description = "RustSec advisories"
 run = "cargo audit"
 
 [tasks.gate]
-description = "fmt, lint, test, doc, check-ts and deny, one after the other"
+description = "fmt, lint, nextest + doctests, doc, check-ts and deny, one after the other"
 run = [
   { task = "fmt" },
   { task = "lint" },
-  { task = "test" },
+  { task = "nextest" },
   { task = "doc" },
   { task = "check-ts" },
   { task = "deny" },
 ]
+
+[tasks.nextest-gate]
+description = "Alias for gate using cargo-nextest and cargo test --doc"
+run = [{ task = "gate" }]
