@@ -141,12 +141,6 @@ checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
 name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -1758,6 +1752,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "no-panic"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc80370b4544f28ffa317e3c3474ee3ecbfe269196c01ae657d9f837a7d944a1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2572,8 +2577,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs"
-version = "0.16.5"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs#3d0094b6644da9fee631ebf0a1cbba3c27989b25"
+version = "0.17.0"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs#be7a3baf688f15a3874ec8e96e897200aed365cc"
 dependencies = [
  "anstream",
  "argon2",
@@ -2582,7 +2587,7 @@ dependencies = [
  "dirs",
  "figment",
  "futures-util",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "owo-colors",
  "rand",
  "rand_distr",
@@ -2594,6 +2599,7 @@ dependencies = [
  "seleniumbase-rs-plugin",
  "serde",
  "serde_json",
+ "stack-allocator",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2610,8 +2616,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs-plugin"
-version = "0.13.0"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-plugins?rev=0787189fe6fcc45c810f2e2cf41cf0058b653647#0787189fe6fcc45c810f2e2cf41cf0058b653647"
+version = "0.14.0"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-plugins?rev=8b9461df96cc701c6e069ceb505c38053e60a83d#8b9461df96cc701c6e069ceb505c38053e60a83d"
 dependencies = [
  "async-trait",
  "serde",
@@ -2621,11 +2627,11 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs-stealth"
-version = "0.16.5"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#92a950663e60461d7dc61a1be8663faa1199d068"
+version = "0.17.0"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#bdbfc57a168ea0577cc57673d23016305708fa01"
 dependencies = [
  "base64 0.23.1",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "seleniumbase-rs",
  "serde",
  "serde_json",
@@ -2830,6 +2836,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2908,6 +2925,15 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stack-allocator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ab773d7af9c564d271ff362dec7d949f3f21a07de1bbadfd4198bb7ba45bf81"
+dependencies = [
+ "no-panic",
+]
 
 [[package]]
 name = "static_vcruntime"
@@ -3134,7 +3160,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "syn 2.0.119",
  "tauri-utils",
  "thiserror 2.0.21",
@@ -3176,9 +3202,9 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-sbrs-automation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "block2",
  "objc2",
  "objc2-app-kit",
@@ -3188,7 +3214,7 @@ dependencies = [
  "seleniumbase-rs",
  "seleniumbase-rs-stealth",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "tauri",
  "tauri-plugin",
  "tiny_http",

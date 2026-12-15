@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## [0.3.0] - 2026-12-15
 
 ### Changed
 
+- **Sync with `seleniumbase-rs` `0.17.0` and `seleniumbase-rs-stealth` `0.17.0` (`Cargo.toml`, `examples/tauri-profile-manager`)**: Updated `seleniumbase-rs` and `seleniumbase-rs-stealth` dependencies from `0.16.5` to `0.17.0`, and updated macOS/dev dependencies (`base64` `0.23`, `sha2` `0.11`, `tokio` `1.54`).
+- **Tooling & lints (`mise.toml`, `.gitlab-ci.yml`, `deslopfy.toml`)**: Added repeatable `mise` check tasks (`fmt`, `lint`, `test`, `deny`, `gate`), enabled opt-in `deslopfy` rules, and cleaned up stylistic lint findings across the crate and example.
 - **Sync with `seleniumbase-rs` `0.13.0` `ErrorKind` API (`src/stealth.rs`, `examples/tauri-profile-manager/src-tauri/src/storage.rs`)**: Re-exported `ErrorKind` from `stealth`, updated `DevToolsChannel` `# Errors` doc links and closed-channel test assertion to `ErrorKind::{CdpDriver, BrowserDisconnected}`, updated `StorageError::from` and vault error tests in `examples/tauri-profile-manager` to match `error.kind()` against `ErrorKind::Authentication` and construct errors via `SeleniumBaseError::{authentication, database}`, and updated `README.md` (`BaseCase::alert_text`).
 
 ## [0.2.0] - 2026-11-29

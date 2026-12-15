@@ -12,7 +12,10 @@ fn the_generated_page_script_matches_its_typescript_source() {
     let source = std::fs::read(format!("{dir}/src/bridge.ts")).expect("src/bridge.ts exists");
     let generated =
         std::fs::read_to_string(format!("{dir}/src/bridge.js")).expect("src/bridge.js exists");
-    let expected = format!("{:x}", Sha256::digest(&source));
+    let expected: String = Sha256::digest(&source)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let header = generated.lines().next().unwrap_or_default();
     let recorded = header
         .split("(sha256: ")

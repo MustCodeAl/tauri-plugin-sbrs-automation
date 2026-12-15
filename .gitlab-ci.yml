@@ -50,6 +50,7 @@ variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
   MISE_VERSION: "v2026.12.0"
   MISE_INSTALL_PATH: /usr/local/bin/mise
+  MBX_VERSION: "v2.0.1"
 
 .rules_automatic:
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -67,39 +68,64 @@ variables:
 .rust:
   image: rust:${RUST_VERSION}-bookworm
   variables:
-    MISE_ENABLE_TOOLS: rust
+    MISE_ENABLE_TOOLS: rust,cargo-nextest
   before_script:
     - !reference [.mise_install]
     - mise exec -- rustup component add clippy rustfmt
     - mise exec -- rustup show active-toolchain
 
-# The cargo registry and the build folder, keyed by Cargo.lock. Saved even when the job fails: a
-# failed test run still built every dependency. Test executables are linked again on the next run,
-# so they are dropped before the upload.
-.target_cache:
+.mbx_install:
+  - |
+    if ! command -v mbx >/dev/null; then
+      tmp=$(mktemp -d)
+      archive="mbx-x86_64-unknown-linux-musl.tar.gz"
+      release="https://github.com/jdx/mr-boxington/releases/download/${MBX_VERSION}"
+      (
+        cd "$tmp"
+        curl -fsSLO "${release}/${archive}"
+        curl -fsSLO "${release}/SHA256SUMS"
+        grep "  ${archive}\$" SHA256SUMS | sha256sum --check --strict -
+        tar -xzf "${archive}" -C /usr/local/bin
+      )
+      rm -rf "$tmp"
+    fi
+  - mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/mise"
+  - mbx --version
+  - mbx setup --global
+  - export PATH="$HOME/.local/share/mbx/bin:$PATH"
+  - mise exec -- which cargo
+
+.mbx_cache:
+  variables:
+    MBX_CACHE_DIR: $CI_PROJECT_DIR/.mbx
+    MBX_TARGET_VIEWS: "0"
+    MBX_SHARED_INCREMENTAL: "false"
+    MBX_EAGER_INCREMENTAL: "false"
+    MBX_GC_MAX_SIZE: "3GiB"
+    MBX_GC_INCREMENTAL_MAX_SIZE: "0B"
+    MBX_GC_STORE_RESERVE_SIZE: "4GiB"
+    MBX_GC_AUTO: "0"
+    MBX_SCHEDULER_TESTS: "1"
+    MBX_SUMMARY: "ci"
+  before_script:
+    - !reference [.rust, before_script]
+    - !reference [.mbx_install]
   cache:
-    key:
-      prefix: rust-target
-      files:
-        - Cargo.lock
+    key: "mbx-rust-${RUST_VERSION}"
     paths:
       - .cargo/registry/index/
       - .cargo/registry/cache/
       - .cargo/git/db/
-      - target/
+      - .mbx/
     when: always
   after_script:
-    - |
-      [ -d target/debug ] || exit 0
-      rm -rf target/doc target/debug/incremental target/debug/examples target/tmp
-      find target/debug -maxdepth 1 -type f -delete
-      find target/debug/deps -type f -perm /111 ! -name '*.so' -delete
+    - '[ -x /usr/local/bin/mbx ] && mbx gc --max-size 3GiB || true'
 
 # All features: `cdp`, and `stealth`, which brings the seleniumbase-rs library from git.
 gate:
   extends:
     - .rust
-    - .target_cache
+    - .mbx_cache
   rules:
     - !reference [.rules_automatic]
   timeout: 1h
@@ -112,12 +138,12 @@ gate:
 test:
   extends:
     - .rust
-    - .target_cache
+    - .mbx_cache
   rules:
     - !reference [.rules_automatic]
   timeout: 1h
   variables:
-    MISE_ENABLE_TOOLS: rust,node
+    MISE_ENABLE_TOOLS: rust,cargo-nextest,node
     MISE_DATA_DIR: $CI_PROJECT_DIR/.mise
     MISE_CACHE_DIR: $CI_PROJECT_DIR/.mise/cache
   script:
