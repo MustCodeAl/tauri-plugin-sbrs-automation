@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.2] - 2026-12-17
+
+### Changed
+
+- **Sync with `seleniumbase-rs` `0.17.2` and `seleniumbase-rs-stealth` `0.17.2` (`Cargo.toml`, `examples/tauri-profile-manager`)**: Updated `seleniumbase-rs` and `seleniumbase-rs-stealth` dependencies and lockfiles to `0.17.2`.
+
 ## [0.3.1] - 2026-12-15
 
 ### Changed
