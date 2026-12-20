@@ -1,0 +1,14 @@
+{
+  "$schema": "https://unpkg.com/knip@5/overview/schema.json",
+  "entry": [
+    "examples/tauri-profile-manager/src/main.js",
+    "examples/tauri-profile-manager/src/toolbar.js",
+    "tests/bridge.test.mjs"
+  ],
+  "project": [
+    "src/**/*.ts",
+    "scripts/**/*.mjs",
+    "examples/tauri-profile-manager/src/**/*.js",
+    "tests/**/*.mjs"
+  ]
+}

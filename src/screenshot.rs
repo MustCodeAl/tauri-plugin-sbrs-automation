@@ -44,9 +44,10 @@ pub fn take<R: Runtime>(
     let target = window.clone();
     window
         .run_on_main_thread(move || {
-            if let Err(error) = start(&target, area, sender.clone()) {
-                // Ignore send errors because the caller may have already timed out.
-                let _ = sender.send(Err(error));
+            if let Err(error) = start(&target, area, sender.clone())
+                && sender.send(Err(error)).is_err()
+            {
+                // The caller may have already timed out.
             }
         })
         .map_err(|error| failed_with("cannot reach the main thread", error))?;
@@ -96,8 +97,9 @@ fn start<R: Runtime>(
                 |error| format!("WebKit gave no snapshot: {}", error.localizedDescription()),
             ))),
         };
-        // Ignore send errors because the caller may have already timed out.
-        let _ = sender.send(tiff);
+        if sender.send(tiff).is_err() {
+            // The caller may have already timed out.
+        }
     });
     // SAFETY: the configuration and the handler are valid, and WebKit calls
     // the handler once, on the main thread.

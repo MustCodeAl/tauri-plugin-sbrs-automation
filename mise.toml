@@ -66,6 +66,42 @@ run = "cargo deny --all-features check"
 description = "RustSec advisories"
 run = "cargo audit"
 
+[tasks.deslop]
+description = "Run deslop static checks across the repository (Rust + guest-js TS)"
+run = "deslop check"
+
+[tasks.deslop-verbose]
+description = "Run deslop static checks with every finding expanded"
+run = "deslop check --verbose"
+
+[tasks.deslop-changed]
+description = "Run strict deslop static checks on uncommitted git changes"
+run = "deslop check --changed --strict"
+
+[tasks.deslop-gate]
+description = "Run full deslop gate verification and emit .deslop/receipt.json"
+run = "deslop gate --receipt .deslop/receipt.json"
+
+[tasks.deslop-inspect]
+description = "Inspect the latest .deslop/receipt.json gate receipt"
+run = "deslop inspect .deslop/receipt.json"
+
+[tasks.deslop-doctor]
+description = "Check installed toolchains and RUSTC_WRAPPER/cache conflicts"
+run = "deslop doctor"
+
+[tasks.deslop-deps]
+description = "Inspect Cargo.lock for duplicate crates, git sources, native TLS, and features"
+run = "deslop deps"
+
+[tasks.deslop-dsm]
+description = "Render workspace Dependency Structure Matrix (DSM) and check crate layering"
+run = "deslop dsm"
+
+[tasks.deslop-timings]
+description = "Analyze latest cargo build --timings HTML and rank slowest/duplicate crates"
+run = "deslop timings"
+
 [tasks.deslopfy]
 description = "Run cargo-deslopfy static hygiene audit"
 run = "cargo deslopfy"
@@ -75,20 +111,15 @@ description = "Synchronize the local TokenSave code graph index"
 run = "tokensave sync"
 
 [tasks.gate]
-description = "fmt, lint, nextest + doctests, doc, check-ts, deny, and deslopfy, one after the other"
-run = [
-  { task = "fmt" },
-  { task = "lint" },
-  { task = "nextest" },
-  { task = "doc" },
-  { task = "check-ts" },
-  { task = "deny" },
-  { task = "deslopfy" },
-]
+description = "Run deslop-gate (fmt, clippy, nextest + doctests, doc, deny, shear, deslopfy, deslop-please, TS checks)"
+run = [{ task = "deslop-gate" }]
 
 [tasks.gate-release]
-description = "Full release gate for tauri-plugin-sbrs-automation"
-run = [{ task = "gate" }]
+description = "Full release gate for tauri-plugin-sbrs-automation (deslop-gate + cargo audit)"
+run = [
+  { task = "deslop-gate" },
+  { task = "audit" },
+]
 
 [tasks.nextest-gate]
 description = "Alias for gate using cargo-nextest and cargo test --doc"

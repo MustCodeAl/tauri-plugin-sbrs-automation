@@ -186,8 +186,9 @@ impl Pending {
                     field("message"),
                 ))
             };
-            // The caller may have stopped waiting; then nobody needs the answer.
-            let _ = sender.send(result);
+            if sender.send(result).is_err() {
+                // The caller may have stopped waiting; then nobody needs the answer.
+            }
         }
     }
 
