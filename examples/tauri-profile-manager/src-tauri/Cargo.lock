@@ -5608,8 +5608,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs"
-version = "0.17.2"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs#41bdadbeb85b4187ac98ae9efdf5dab150c6ffab"
+version = "0.17.6"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs#323ecdc7202b1810fc318bfa2e22bab3e529d5a1"
 dependencies = [
  "anstream",
  "argon2",
@@ -5665,8 +5665,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs-stealth"
-version = "0.17.2"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#c8028fe152c5339ee7418c4b2e2ef0d774d6c750"
+version = "0.17.3"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#899239e3415c472a7918579d3d172ade6265bb37"
 dependencies = [
  "base64 0.23.1",
  "jiff 1.1.1",
@@ -6481,7 +6481,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-sbrs-automation"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -6520,7 +6520,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

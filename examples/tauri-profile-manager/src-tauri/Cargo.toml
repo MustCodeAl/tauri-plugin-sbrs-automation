@@ -40,15 +40,14 @@ serde_json = "1"
 # `turso` provides `storage::ProfileVault`, the encrypted profile store. Plain
 # git URLs match `seleniumbase-rs-stealth` and the plugin so Cargo unifies all
 # copies of `seleniumbase-rs` to one commit.
-seleniumbase-rs = { version = "0.17.2", git = "https://github.com/MustCodeAl/seleniumbase-rs", features = ["turso"] }
-seleniumbase-rs-stealth = { version = "0.17.2", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", default-features = false, features = ["client"] }
+seleniumbase-rs = { version = "0.17.6", git = "https://github.com/MustCodeAl/seleniumbase-rs", features = ["turso"] }
+seleniumbase-rs-stealth = { version = "0.17.3", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "net"] }
 uuid = { version = "1", features = ["v4"] }
 actix-web = "4"
 actix-cors = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The vault passphrase lives in the operating system's keychain. Keyring 4's
 # `v1` feature is the simple API; it pulls in only the store for the target
 # platform (Keychain on macOS, Credential Manager on Windows, Secret Service on
@@ -67,7 +66,7 @@ tauri-plugin-sbrs-automation = { path = "../../..", features = ["stealth"] }
 [dev-dependencies]
 # `test-util` adds `sb_cdp::Browser::new_mocked`, so Pure CDP sessions can be
 # tested without launching Chrome.
-seleniumbase-rs = { version = "0.17.2", git = "https://github.com/MustCodeAl/seleniumbase-rs", features = ["turso", "test-util"] }
+seleniumbase-rs = { version = "0.17.6", git = "https://github.com/MustCodeAl/seleniumbase-rs", features = ["turso", "test-util"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros"] }
 

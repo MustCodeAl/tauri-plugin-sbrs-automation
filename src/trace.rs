@@ -62,8 +62,9 @@ mod appkit {
         let target = window.clone();
         if window
             .run_on_main_thread(move || {
-                // Ignore send errors because the caller may have already timed out.
-                let _ = sender.send(read(&target));
+                if sender.send(read(&target)).is_err() {
+                    // The caller may have already timed out.
+                }
             })
             .is_err()
         {
