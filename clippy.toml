@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::sync::PoisonError::into_inner", reason = "centralize intentional poison recovery in crate::lock_unpoisoned" },
+]

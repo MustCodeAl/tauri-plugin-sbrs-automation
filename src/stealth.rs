@@ -260,6 +260,10 @@ fn event_params(params: &[u8]) -> Value {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "centralized single-operation lock helper so a panicking DevTools observer cannot poison channel state"
+)]
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

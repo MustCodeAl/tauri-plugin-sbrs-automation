@@ -9,6 +9,7 @@
 #   test          the Rust tests (the page script's tests run under Node.js)
 #   typecheck     `tsc --noEmit` of src/bridge.ts
 #   supply-chain  cargo deny and cargo audit
+#   deslop        static Rust/TS verification via deslop (pinned DESLOP_VERSION)
 #
 # The plugin depends on `tauri` with its default features off, and the lock file holds no GTK,
 # WebKitGTK or OpenSSL crate, so the Rust image needs no system library. The macOS-only code
@@ -51,6 +52,7 @@ variables:
   MISE_VERSION: "v2026.12.0"
   MISE_INSTALL_PATH: /usr/local/bin/mise
   MBX_VERSION: "v2.1.0"
+  DESLOP_VERSION: "v0.5.0"
 
 .rules_automatic:
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -216,3 +218,26 @@ supply-chain:
     - export PATH="$CI_PROJECT_DIR/.cargo-audit/bin:$PATH"
     - mise run deny
     - mise exec -- cargo audit
+
+# Fast static Rust & TypeScript verification via `deslop` (built once per DESLOP_VERSION and cached).
+deslop:
+  stage: test
+  image: rust:${RUST_VERSION}-bookworm
+  rules:
+    - !reference [.rules_automatic]
+  cache:
+    key: "deslop-cli-${DESLOP_VERSION}-linux-amd64"
+    paths:
+      - .deslop-bin/
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+    when: always
+  script:
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/.deslop-bin/bin/deslop" ] || ! "$CI_PROJECT_DIR/.deslop-bin/bin/deslop" --version | grep -q "${DESLOP_VERSION#v}"; then
+        cargo install --git https://github.com/MustCodeAl/deslop.git --tag "$DESLOP_VERSION" --locked --root "$CI_PROJECT_DIR/.deslop-bin" cli-app
+      fi
+    - export PATH="$CI_PROJECT_DIR/.deslop-bin/bin:$PATH"
+    - deslop --version
+    - deslop check --severity error

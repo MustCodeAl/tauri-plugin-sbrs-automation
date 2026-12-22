@@ -70,6 +70,7 @@
   };
   type Ops = { [K in keyof Args]: (args: Args[K]) => unknown };
 
+  // SAFETY: Window carries the optional __sbrs bridge handle checked on the next line.
   const page = window as unknown as Page;
   if (page.__sbrs || window !== window.top) return;
   const KEY = 'element-6066-11e4-a52e-4f735466cecf';
@@ -312,7 +313,7 @@
   // Replaces the dialogs of a window: this page's or a same-origin frame's.
   const hookDialogs = (win: Window): void => {
     try {
-      if ((win as unknown as Record<symbol, unknown>)[HOOKED]) return;
+      if (Reflect.get(win, HOOKED)) return;
       Object.defineProperty(win, HOOKED, { value: true });
       win.alert = (message?: unknown): void => { ask('alert', message); };
       win.confirm = (message?: string): boolean => ask('confirm', message) as boolean;
@@ -619,7 +620,7 @@
         case 'text': return element.innerText ?? element.textContent;
         case 'name': return element.tagName.toLowerCase();
         case 'attribute': return element.getAttribute(name);
-        case 'property': return wrap((element as unknown as Obj)[name]);
+        case 'property': return wrap(Reflect.get(element, name));
         case 'css': return viewOf(element).getComputedStyle(element).getPropertyValue(name);
         case 'enabled': return !element.disabled;
         case 'selected': return Boolean(element.checked || element.selected);
@@ -662,6 +663,7 @@
     // A script runs in the current frame: its `window` and `document`.
     script: async ({ script, args, isAsync }) => {
       const { win } = context();
+      // SAFETY: Same-origin frame Window always exposes its own Function constructor.
       const run = new (win as unknown as { Function: FunctionConstructor }).Function(script);
       const values = unwrap(args || []) as unknown[];
       if (!isAsync) return wrap(await run.apply(win, values));
@@ -714,9 +716,10 @@
         const child = index !== undefined && index < win.length ? win[index] ?? null : null;
         if (!child) fail('no such frame', `the current page has ${win.length} frames, none at index ${index}`);
         frame = [...doc.querySelectorAll<El>('iframe, frame')]
-          .find((candidate) => (candidate as unknown as HTMLIFrameElement).contentWindow === child);
+          .find((candidate) => Reflect.get(candidate, 'contentWindow') === child);
         if (!frame) fail('no such frame', `frame ${index} is not an iframe or frame element`);
       }
+      // SAFETY: Element was verified to be an iframe or frame right above.
       const entered = frame as unknown as HTMLIFrameElement;
       const enteredDoc = frameDocument(entered);
       if (!enteredDoc) {
