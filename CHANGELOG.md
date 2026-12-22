@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4] - 2026-12-22
+
+### Changed
+
+- **Sync with `seleniumbase-rs` `0.17.7` and `seleniumbase-rs-stealth` `0.17.7` (`Cargo.toml`, `examples/tauri-profile-manager`)**: Updated `seleniumbase-rs` and `seleniumbase-rs-stealth` dependencies and lockfiles to `0.17.7`.
+- **Static hygiene & CI (`clippy.toml`, `src/lib.rs`, `src/stealth.rs`, `src/webdriver.rs`, `src/bridge.ts`, `src/bridge.js`, `.gitlab-ci.yml`)**: Centralized mutex poison recovery via `lock_unpoisoned` backed by `clippy.toml` `disallowed-methods`, replaced unchecked TypeScript casts in `src/bridge.ts` with `Reflect.get` / documented safety invariants, rebuilt `src/bridge.js`, and added the cached `deslop` (`v0.5.0`) GitLab CI job.
+
 ## [0.3.2] - 2026-12-17
 
 ### Changed

@@ -158,13 +158,18 @@ struct Pending {
     waiting: Mutex<HashMap<u64, mpsc::Sender<Result<Value, WebDriverError>>>>,
 }
 
+/// Locks `mutex`, recovering if a handler panicked so subsequent WebDriver calls keep working.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "centralized single-operation lock helper so a panicking handler cannot poison plugin state"
+)]
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Pending {
     fn finish(&self, id: u64, ok: bool, value: Value) {
-        let sender = self
-            .waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        let sender = lock_unpoisoned(&self.waiting).remove(&id);
         if let Some(sender) = sender {
             let result = if ok {
                 Ok(value)
@@ -193,10 +198,7 @@ impl Pending {
     }
 
     fn forget(&self, id: u64) {
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        lock_unpoisoned(&self.waiting).remove(&id);
     }
 }
 
@@ -227,11 +229,7 @@ impl<R: Runtime> Bridge for TauriBridge<R> {
         let window = self.driven_window()?;
         let id = self.pending.next.fetch_add(1, Ordering::Relaxed);
         let (sender, answer) = mpsc::channel();
-        self.pending
-            .waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, sender);
+        lock_unpoisoned(&self.pending.waiting).insert(id, sender);
         // Both values are JSON literals, so they are valid JavaScript as they are.
         let script = format!(
             "window.__sbrs && window.__sbrs.run({id}, {}, {args});",

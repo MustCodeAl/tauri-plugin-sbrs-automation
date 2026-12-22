@@ -381,10 +381,7 @@ impl<B: Bridge> Driver<B> {
             ("POST", ["session"]) => self.new_session(),
             ("DELETE", ["session", id]) => {
                 self.check_session(id)?;
-                *self
-                    .session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *crate::lock_unpoisoned(&self.session) = None;
                 Ok(Value::Null)
             }
             (_, ["session", id, command @ ..]) => {
@@ -415,10 +412,7 @@ impl<B: Bridge> Driver<B> {
         })?;
         let number = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("sbrs-automation-{number}");
-        *self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.clone());
+        *crate::lock_unpoisoned(&self.session) = Some(id.clone());
         *self.timeouts_mut() = timeouts;
         Ok(json!({
             "sessionId": id,
@@ -433,10 +427,7 @@ impl<B: Bridge> Driver<B> {
     }
 
     fn check_session(&self, id: &str) -> Result<(), WebDriverError> {
-        let current = self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = crate::lock_unpoisoned(&self.session);
         if current.as_deref() == Some(id) {
             Ok(())
         } else {
@@ -452,9 +443,7 @@ impl<B: Bridge> Driver<B> {
     }
 
     fn timeouts_mut(&self) -> std::sync::MutexGuard<'_, Timeouts> {
-        self.timeouts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock_unpoisoned(&self.timeouts)
     }
 
     fn timeouts(&self) -> Timeouts {

@@ -1,4 +1,4 @@
-// Generated from src/bridge.ts (sha256: 2912bd80c65b380e8b936ae6d1bea917d4e1198020c150417559b1c076e1734a); edit bridge.ts and run "bun run bridge".
+// Generated from src/bridge.ts (sha256: 760cbe084c41a9b77eb19aebc61bbc898d615600ff363e50d6205e164491270b); edit bridge.ts and run "bun run bridge".
 (() => {
   // src/bridge.ts
   (() => {
@@ -236,7 +236,7 @@
     const crossOriginFrames = new WeakSet;
     const hookDialogs = (win) => {
       try {
-        if (win[HOOKED])
+        if (Reflect.get(win, HOOKED))
           return;
         Object.defineProperty(win, HOOKED, { value: true });
         win.alert = (message) => {
@@ -614,7 +614,7 @@
           case "attribute":
             return element.getAttribute(name);
           case "property":
-            return wrap(element[name]);
+            return wrap(Reflect.get(element, name));
           case "css":
             return viewOf(element).getComputedStyle(element).getPropertyValue(name);
           case "enabled":
@@ -717,7 +717,7 @@
           const child = index !== undefined && index < win.length ? win[index] ?? null : null;
           if (!child)
             fail("no such frame", `the current page has ${win.length} frames, none at index ${index}`);
-          frame = [...doc.querySelectorAll("iframe, frame")].find((candidate) => candidate.contentWindow === child);
+          frame = [...doc.querySelectorAll("iframe, frame")].find((candidate) => Reflect.get(candidate, "contentWindow") === child);
           if (!frame)
             fail("no such frame", `frame ${index} is not an iframe or frame element`);
         }
