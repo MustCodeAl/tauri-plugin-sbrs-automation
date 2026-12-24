@@ -6,3 +6,5 @@ node_modules/
 /.mise/
 /.cargo/
 /.cargo-audit/
+.unsloppy/
+.unsloppy-bin/

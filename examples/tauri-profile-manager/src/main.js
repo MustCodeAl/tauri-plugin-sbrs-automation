@@ -397,6 +397,10 @@ function openProfileDialog(profile) {
   $("#latitude").value = isEdit && profile.latitude != null ? profile.latitude : "";
   $("#longitude").value = isEdit && profile.longitude != null ? profile.longitude : "";
   $("#accuracy").value = isEdit && profile.accuracy != null ? profile.accuracy : "";
+  $("#user-data-dir").value = isEdit ? (profile.user_data_dir || "") : "";
+  $("#referrer-rules").value = isEdit && Array.isArray(profile.referrer_rules) && profile.referrer_rules.length > 0
+    ? JSON.stringify(profile.referrer_rules, null, 2)
+    : "";
   $("#headless").checked = isEdit ? Boolean(profile.headless) : false;
   fillDialogFolders(isEdit ? profile.folder_id : "default");
   fillDialogTags(isEdit ? profile.tags || [] : []);
@@ -413,6 +417,7 @@ function syncEngineFields() {
   $("#container-url").disabled = !webdriver;
   $("#profile-browser").disabled = !webdriver;
   $("#profile-mode").disabled = !webdriver;
+  $("#user-data-dir").disabled = webdriver;
 }
 
 async function submitProfileDialog(e) {
@@ -423,6 +428,20 @@ async function submitProfileDialog(e) {
   };
   const selectedTags = [...document.querySelectorAll("#profile-tags input:checked")].map((i) => i.value);
   const id = $("#profile-id").value;
+  const userDataDir = $("#user-data-dir").value.trim();
+  const rulesRaw = $("#referrer-rules").value.trim();
+  let referrerRules;
+  if (rulesRaw) {
+    try {
+      referrerRules = JSON.parse(rulesRaw);
+      if (!Array.isArray(referrerRules)) {
+        throw new Error("Expected a JSON array of referrer rule objects");
+      }
+    } catch (err) {
+      setStatus(`Invalid referrer rules JSON: ${err}`);
+      return;
+    }
+  }
   const body = {
     name: $("#profile-name").value.trim(),
     engine: $("#profile-engine").value,
@@ -439,6 +458,10 @@ async function submitProfileDialog(e) {
     folder_id: $("#profile-folder").value,
     tags: selectedTags,
   };
+  if (userDataDir) body.user_data_dir = userDataDir;
+  else if (id) body.user_data_dir = null;
+  if (referrerRules) body.referrer_rules = referrerRules;
+  else if (id) body.referrer_rules = [];
   const fingerprint = buildFingerprint(editingFingerprint);
   if (fingerprint) body.fingerprint = fingerprint;
   else if (id) body.fingerprint = null; // explicit clear on edit
@@ -487,9 +510,11 @@ function confirmDeleteProfile(p) {
 async function cloneProfile(p) {
   setStatus(`Cloning ${p.name}…`);
   try {
-    const clone = await api(`/api/v1/profiles/${p.id}/clone`, { method: "POST" });
     const newName = `${p.name} (copy)`;
-    await api(`/api/v1/profiles/${clone.id}`, { method: "POST", body: JSON.stringify({ name: newName }) });
+    await api(`/api/v1/profiles/${p.id}/clone`, {
+      method: "POST",
+      body: JSON.stringify({ name: newName }),
+    });
     setStatus(`Cloned as ${newName}`);
     refreshProfiles();
   } catch (e) {
@@ -551,6 +576,19 @@ window.addEventListener("DOMContentLoaded", async () => {
   $("#tag-filter").addEventListener("change", renderProfiles);
   $("#refresh-profiles").addEventListener("click", refreshProfiles);
   $("#refresh-sessions").addEventListener("click", refreshSessions);
+  $("#stop-all-sessions").addEventListener("click", async () => {
+    setStatus("Stopping all active sessions…");
+    try {
+      await api("/api/v1/stop_all");
+      setStatus("All active sessions stopped");
+      await Promise.all([refreshSessions(), refreshProfiles()]);
+    } catch (e) {
+      setStatus(`Stop all failed: ${e}`);
+    }
+  });
+  initWorkspaceControls();
+  initBrowserCores();
+  initBookmarksAndSecurity();
   initMultiLogin();
 
   $("#folder-form").addEventListener("submit", async (e) => {
@@ -598,6 +636,20 @@ window.addEventListener("DOMContentLoaded", async () => {
       setStatus("Script run complete");
     } catch (e) {
       setStatus(`Script run failed: ${e}`);
+    }
+  });
+
+  $("#stop-script").addEventListener("click", async () => {
+    setStatus("Stopping running scripts…");
+    try {
+      const data = await api("/api/v1/script_runner/stop", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      $("#run-script-result").textContent = JSON.stringify(data, null, 2);
+      setStatus(data?.stopped ? `Stopped ${data.cancelled_count} script task(s)` : "No active script runner tasks");
+    } catch (e) {
+      setStatus(`Stop script failed: ${e}`);
     }
   });
 
@@ -683,6 +735,8 @@ window.addEventListener("DOMContentLoaded", async () => {
   showStorageStatus();
   refreshOrg().then(refreshProfiles);
   refreshSessions();
+  refreshWorkspaces();
+  refreshBrowserCores();
 });
 
 // Tells the user when the encrypted profile store could not be opened, so an
@@ -1043,6 +1097,244 @@ function renderPersonasTable() {
   }
 }
 
+let lastMultiLoginReport = null;
+let userSessionToken = null;
+
+async function refreshWorkspaces() {
+  const select = $("#workspace-select");
+  if (!select) return;
+  try {
+    const data = await api("/api/v1/workspaces");
+    const list = data?.workspaces || [];
+    const current = select.value;
+    select.textContent = "";
+    for (const ws of list) {
+      select.appendChild(el("option", { text: ws.name, attrs: { value: ws.id } }));
+    }
+    if (current && list.some((w) => w.id === current)) {
+      select.value = current;
+    }
+  } catch (e) {
+    setStatus(`Workspace refresh failed: ${e}`);
+  }
+}
+
+function initWorkspaceControls() {
+  $("#workspace-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("#new-workspace");
+    const name = input?.value.trim();
+    if (!name) return;
+    try {
+      const created = await api("/api/v1/workspaces", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      if (input) input.value = "";
+      await refreshWorkspaces();
+      if (created?.id && $("#workspace-select")) {
+        $("#workspace-select").value = created.id;
+      }
+      setStatus(`Created workspace ${name}`);
+    } catch (err) {
+      setStatus(`Create workspace failed: ${err}`);
+    }
+  });
+}
+
+async function refreshBrowserCores() {
+  const list = $("#browser-cores-list");
+  if (!list) return;
+  list.textContent = "";
+  try {
+    const data = await api("/api/v1/browser_cores");
+    const cores = data?.cores || [];
+    if (cores.length === 0) {
+      list.appendChild(el("li", { className: "muted", text: "No browser cores found." }));
+      return;
+    }
+    for (const core of cores) {
+      const li = el("li");
+      const row = el("div", { className: "actions" });
+      row.append(
+        el("strong", { text: core.id }),
+        el("span", { className: "tag", text: `${core.kind} · ${core.source}` }),
+        el("span", { className: "muted font-mono", text: core.path }),
+      );
+      if (core.source === "managed") {
+        const delBtn = el("button", {
+          className: "danger",
+          text: "Delete",
+          attrs: { type: "button", "aria-label": `Delete managed core ${core.id}` },
+        });
+        delBtn.addEventListener("click", async () => {
+          try {
+            await api(`/api/v1/delete_browser_core?id=${encodeURIComponent(core.id)}`, {
+              method: "DELETE",
+            });
+            setStatus(`Deleted browser core ${core.id}`);
+            refreshBrowserCores();
+          } catch (err) {
+            setStatus(`Delete core failed: ${err}`);
+          }
+        });
+        row.appendChild(delBtn);
+      }
+      li.appendChild(row);
+      list.appendChild(li);
+    }
+  } catch (err) {
+    setStatus(`Browser cores refresh failed: ${err}`);
+  }
+}
+
+function initBrowserCores() {
+  $("#refresh-cores")?.addEventListener("click", refreshBrowserCores);
+  $("#load-core-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("#core-id").value.trim();
+    const kind = $("#core-kind").value;
+    const path = $("#core-path").value.trim();
+    const url = $("#core-url").value.trim();
+    if (!id || (!path && !url)) {
+      setStatus("Provide a core ID and either a local binary path or download URL");
+      return;
+    }
+    try {
+      await api("/api/v1/load_browser_core", {
+        method: "POST",
+        body: JSON.stringify({
+          id,
+          kind,
+          path: path || undefined,
+          url: url || undefined,
+        }),
+      });
+      $("#load-core-form").reset();
+      setStatus(`Loaded browser core ${id}`);
+      refreshBrowserCores();
+    } catch (err) {
+      setStatus(`Load browser core failed: ${err}`);
+    }
+  });
+}
+
+function initBookmarksAndSecurity() {
+  $("#export-bookmarks")?.addEventListener("click", async () => {
+    const profileId = $("#bookmark-profile-id").value.trim();
+    try {
+      const data = await api("/api/v1/bookmarks/export", {
+        method: "POST",
+        body: JSON.stringify({ profile_id: profileId || undefined }),
+      });
+      $("#bookmarks-result").textContent = JSON.stringify(data, null, 2);
+      setStatus(`Exported ${data?.bookmarks?.length ?? 0} bookmark(s)`);
+    } catch (err) {
+      setStatus(`Bookmark export failed: ${err}`);
+    }
+  });
+
+  $("#import-bookmarks")?.addEventListener("click", async () => {
+    const profileId = $("#bookmark-profile-id").value.trim();
+    const raw = $("#import-bookmarks-json").value.trim();
+    if (!raw) {
+      setStatus("Paste bookmarks JSON to import");
+      return;
+    }
+    let bookmarks;
+    try {
+      bookmarks = JSON.parse(raw);
+    } catch (err) {
+      setStatus(`Invalid bookmarks JSON: ${err}`);
+      return;
+    }
+    try {
+      const data = await api("/api/v1/bookmarks/import", {
+        method: "POST",
+        body: JSON.stringify({ profile_id: profileId || undefined, bookmarks }),
+      });
+      $("#bookmarks-result").textContent = JSON.stringify(data, null, 2);
+      $("#import-bookmarks-json").value = "";
+      setStatus(`Imported ${data?.imported ?? 0} bookmark(s)`);
+    } catch (err) {
+      setStatus(`Bookmark import failed: ${err}`);
+    }
+  });
+
+  $("#auth-signin-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = $("#auth-username").value.trim();
+    const password = $("#auth-password").value;
+    const totpCode = $("#auth-totp").value.trim();
+    try {
+      const data = await api("/api/v1/user/signin", {
+        method: "POST",
+        body: JSON.stringify({
+          username,
+          password,
+          totp_code: totpCode || undefined,
+        }),
+      });
+      userSessionToken = data?.token || null;
+      $("#auth-password").value = "";
+      $("#auth-totp").value = "";
+      $("#auth-status").textContent = `Signed in as ${data.username} (expires in ${data.expires_in}s, 2FA ${data.totp_enabled ? "enabled" : "off"})`;
+      setStatus(`Signed in locally as ${data.username}`);
+    } catch (err) {
+      setStatus(`Sign-in failed: ${err}`);
+    }
+  });
+
+  $("#auth-refresh-token")?.addEventListener("click", async () => {
+    if (!userSessionToken) {
+      setStatus("Sign in first before refreshing the local session token");
+      return;
+    }
+    try {
+      const data = await api("/api/v1/user/refresh_token", {
+        method: "POST",
+        body: JSON.stringify({ token: userSessionToken }),
+      });
+      userSessionToken = data?.token || null;
+      $("#auth-status").textContent = `Refreshed session for ${data.username} (expires in ${data.expires_in}s)`;
+      setStatus("Session token refreshed");
+    } catch (err) {
+      setStatus(`Token refresh failed: ${err}`);
+    }
+  });
+
+  $("#twofa-setup-btn")?.addEventListener("click", async () => {
+    try {
+      const data = await api("/api/v1/2fa/setup", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      $("#twofa-setup-result").textContent = `Secret: ${data.secret}\nURI: ${data.otpauth_uri}`;
+      setStatus("Two-factor secret generated; verify a code to enable 2FA");
+    } catch (err) {
+      setStatus(`2FA setup failed: ${err}`);
+    }
+  });
+
+  $("#twofa-enable-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const code = $("#twofa-enable-code").value.trim();
+    if (!code) return;
+    try {
+      const data = await api("/api/v1/2fa/enable", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+      $("#twofa-enable-code").value = "";
+      if (data?.enabled) {
+        setStatus("Two-factor authentication enabled");
+      }
+    } catch (err) {
+      setStatus(`Enable 2FA failed: ${err}`);
+    }
+  });
+}
+
 function renderTelemetryDeck() {
   const deck = $("#ml-telemetry-deck");
   const count = $("#ml-active-count");
@@ -1051,12 +1343,12 @@ function renderTelemetryDeck() {
   const activeCount = personas.filter((p) => p.status === "running" || p.status === "success").length;
   count.textContent = `${activeCount} / ${personas.length} active`;
 
+  deck.textContent = "";
   if (personas.length === 0) {
-    deck.innerHTML = '<p class="muted">No personas configured.</p>';
+    deck.appendChild(el("p", { className: "muted", text: "No personas configured." }));
     return;
   }
 
-  deck.textContent = "";
   for (const p of personas) {
     const card = el("div", { className: "session-telemetry-card" });
 
@@ -1076,26 +1368,25 @@ function renderTelemetryDeck() {
       badgeText = "AUTHENTICATING";
     } else if (p.status === "success") {
       badgeClass = "status-success";
-      badgeText = "AUTHENTICATED";
+      badgeText = "ISOLATED";
     } else if (p.status === "error") {
       badgeClass = "status-error";
       badgeText = "FAILED";
     }
 
-    const badge = el("span", {
+    head.appendChild(el("span", {
       className: `status-badge ${badgeClass}`,
       text: badgeText,
-    });
-    head.appendChild(badge);
+    }));
     card.appendChild(head);
 
     const stepper = el("div", { className: "stepper-bar" });
     const steps = [
       { id: "lease", label: "Lease" },
-      { id: "fp", label: "Fingerprint" },
+      { id: "fp", label: "Context" },
       { id: "portal", label: "Navigate" },
-      { id: "auth", label: "Credentials" },
-      { id: "isolated", label: "Isolated" },
+      { id: "auth", label: "Cookies" },
+      { id: "isolated", label: "Disposed" },
     ];
 
     for (let i = 0; i < steps.length; i++) {
@@ -1106,31 +1397,34 @@ function renderTelemetryDeck() {
       } else if (p.currentStep === stepNum) {
         stepClass += " active";
       }
-
-      const stepEl = el("div", {
+      stepper.appendChild(el("div", {
         className: stepClass,
         text: steps[i].label,
-      });
-      stepper.appendChild(stepEl);
+      }));
     }
     card.appendChild(stepper);
 
-    const stepDetail = el("div", {
+    card.appendChild(el("div", {
       className: "muted font-mono",
       text: p.stepDetail || "Idle",
       attrs: { style: "font-size: 0.73rem; margin-top: 0.35rem; margin-bottom: 0.2rem;" },
-    });
-    card.appendChild(stepDetail);
+    }));
 
     const details = el("div", { className: "telemetry-details font-mono" });
     const colCtx = el("div");
-    colCtx.innerHTML = `<strong>Context ID</strong>${p.contextId || "pending..."}`;
+    colCtx.append(el("strong", { text: "Context ID" }), document.createTextNode(p.contextId || "pending..."));
 
     const colCookies = el("div");
-    colCookies.innerHTML = `<strong>Isolated Jar</strong>${p.cookies?.length ? p.cookies.length + " sealed" : "--"}`;
+    colCookies.append(
+      el("strong", { text: "Isolated Jar" }),
+      document.createTextNode(p.cookies ? `${p.cookies.length} read` : "--"),
+    );
 
     const colStatus = el("div");
-    colStatus.innerHTML = `<strong>Separation</strong>${p.status === "success" ? "100% Zero-Leak" : "--"}`;
+    let sepLabel = "--";
+    if (p.status === "success") sepLabel = "Isolated";
+    else if (p.status === "error") sepLabel = "Error";
+    colStatus.append(el("strong", { text: "Separation" }), document.createTextNode(sepLabel));
 
     details.append(colCtx, colCookies, colStatus);
     card.appendChild(details);
@@ -1139,50 +1433,50 @@ function renderTelemetryDeck() {
   }
 }
 
-function renderPairwiseVerification() {
+function renderPairwiseVerification(report = lastMultiLoginReport) {
   const tbody = $("#ml-pairwise-tbody");
   const section = $("#ml-pairwise-section");
   const jarsGrid = $("#ml-cookie-jars-grid");
   if (!tbody || !section) return;
 
-  const activePersonas = personas.filter((p) => p.status === "success" && p.cookies?.length > 0);
-  if (activePersonas.length < 2) return;
+  const contexts = report?.contexts || [];
+  const pairwise = report?.pairwise || [];
+  if (contexts.length === 0) return;
 
   tbody.textContent = "";
 
-  const pairs = [];
-  for (let i = 0; i < activePersonas.length; i++) {
-    for (let j = i + 1; j < activePersonas.length; j++) {
-      pairs.push({ a: activePersonas[i], b: activePersonas[j] });
-    }
-  }
-
-  for (const { a, b } of pairs) {
+  const countByName = new Map(contexts.map((c) => [c.account_name, c.cookies_count ?? (c.cookies?.length || 0)]));
+  for (const pair of pairwise) {
     const tr = el("tr");
 
     const tdPair = el("td");
-    tdPair.innerHTML = `<strong>${a.name}</strong> ↔ <strong>${b.name}</strong>`;
+    tdPair.append(
+      el("strong", { text: pair.account_a }),
+      document.createTextNode(" ↔ "),
+      el("strong", { text: pair.account_b }),
+    );
 
     const tdCtx = el("td", {
-      text: `${a.contextId} ↔ ${b.contextId}`,
+      text: `${pair.context_a || "none"} ↔ ${pair.context_b || "none"}`,
       className: "muted",
     });
 
     const tdCounts = el("td", {
-      text: `${a.cookies.length} / ${b.cookies.length}`,
+      text: `${countByName.get(pair.account_a) ?? 0} / ${countByName.get(pair.account_b) ?? 0}`,
     });
 
-    const aVals = new Set(a.cookies.map((c) => c.value));
-    const collisions = b.cookies.filter((c) => aVals.has(c.value));
+    const sharedCount = pair.shared_tokens?.length || 0;
     const tdIntersect = el("td");
-    const badgeIntersect = el("span", {
-      className: `status-badge ${collisions.length === 0 ? "status-success" : "status-error"}`,
-      text: collisions.length === 0 ? "0 shared (∅)" : `${collisions.length} shared`,
-    });
-    tdIntersect.appendChild(badgeIntersect);
+    tdIntersect.appendChild(el("span", {
+      className: `status-badge ${sharedCount === 0 ? "status-success" : "status-error"}`,
+      text: sharedCount === 0 ? "0 shared (∅)" : `${sharedCount} shared`,
+    }));
 
     const tdStatus = el("td");
-    tdStatus.innerHTML = '<span class="pairwise-verdict-pass">PASS — Cryptographically Isolated</span>';
+    tdStatus.appendChild(el("span", {
+      className: pair.isolated ? "pairwise-verdict-pass" : "status-badge status-error",
+      text: pair.isolated ? "PASS — Isolated Contexts" : "FAIL — Isolation Violation",
+    }));
 
     tr.append(tdPair, tdCtx, tdCounts, tdIntersect, tdStatus);
     tbody.appendChild(tr);
@@ -1190,27 +1484,36 @@ function renderPairwiseVerification() {
 
   if (jarsGrid) {
     jarsGrid.textContent = "";
-    for (const p of activePersonas) {
+    for (const ctx of contexts) {
       const card = el("div", { className: "cookie-jar-card" });
 
       const header = el("div", { className: "cookie-jar-header" });
-      header.innerHTML = `<strong>${p.name}</strong><span class="muted">${p.contextId}</span>`;
+      header.append(
+        el("strong", { text: ctx.account_name }),
+        el("span", { className: "muted", text: ctx.context_id || "no-context" }),
+      );
       card.appendChild(header);
 
       const list = el("div", { className: "cookie-list" });
-      for (const c of p.cookies) {
-        const item = el("div", { className: "cookie-item" });
-        item.innerHTML = `<span class="cookie-name">${c.name}</span><span class="cookie-val">${c.value}</span>`;
-        list.appendChild(item);
+      if ((ctx.cookies || []).length === 0) {
+        list.appendChild(el("div", { className: "muted", text: ctx.error ? `Error: ${ctx.error}` : "No cookies returned for target origin." }));
+      } else {
+        for (const c of ctx.cookies) {
+          const item = el("div", { className: "cookie-item" });
+          item.append(
+            el("span", { className: "cookie-name", text: c.name }),
+            el("span", { className: "cookie-val", text: c.value }),
+          );
+          list.appendChild(item);
+        }
       }
       card.appendChild(list);
 
-      const footer = el("div", {
+      card.appendChild(el("div", {
         className: "muted",
+        text: ctx.partition_digest ? `Partition Digest: ${ctx.partition_digest}` : "Partition Digest: --",
         attrs: { style: "font-size: 0.68rem; margin-top: 0.2rem;" },
-      });
-      footer.textContent = `Partition Hash: sha256:${Math.random().toString(16).substring(2, 10)}`;
-      card.appendChild(footer);
+      }));
 
       jarsGrid.appendChild(card);
     }
@@ -1241,8 +1544,9 @@ function initMultiLogin() {
       sessionId: null,
       cookiesCount: 0,
       contextId: null,
+      partitionDigest: null,
       currentStep: 0,
-      stepDetail: "Ready to lease context",
+      stepDetail: "Ready to launch isolated context",
       cookies: [],
     });
 
@@ -1251,83 +1555,97 @@ function initMultiLogin() {
   });
 
   $("#btn-multi-login-launch")?.addEventListener("click", async () => {
+    if (personas.length === 0) {
+      setStatus("Add at least one persona before launching");
+      return;
+    }
     const targetUrl = $("#ml-target-url")?.value.trim() || "https://seleniumbase.io/simple/login";
     const launchBtn = $("#btn-multi-login-launch");
     if (!launchBtn) return;
 
     launchBtn.disabled = true;
-    launchBtn.textContent = "Launching Sessions...";
-    setStatus("Initiating multi-account concurrent login flows with stepper state machine...");
+    launchBtn.textContent = "Running Isolated Contexts…";
+    setStatus(`Launching ${personas.length} isolated Pure CDP contexts for ${targetUrl}…`);
 
-    for (let i = 0; i < personas.length; i++) {
-      personas[i].status = "running";
-      personas[i].contextId = `ctx-iso-${personas[i].username.split('_')[0]}-${Math.random().toString(36).substring(2, 6)}`;
-      personas[i].currentStep = 1;
-      personas[i].stepDetail = "Acquiring isolated pool lease";
-      personas[i].cookies = [];
+    for (const p of personas) {
+      p.status = "running";
+      p.contextId = null;
+      p.partitionDigest = null;
+      p.currentStep = 2;
+      p.stepDetail = `Creating isolated BrowserContext for ${p.username}`;
+      p.cookies = [];
+      p.cookiesCount = 0;
     }
     renderTelemetryDeck();
 
     try {
-      await new Promise((r) => setTimeout(r, 260));
-      for (const p of personas) {
-        p.currentStep = 2;
-        p.stepDetail = `Synthesizing ${p.os} fingerprint & audio/canvas noise`;
-      }
-      renderTelemetryDeck();
-
-      await new Promise((r) => setTimeout(r, 280));
-      for (const p of personas) {
-        p.currentStep = 3;
-        p.stepDetail = `Navigating to ${targetUrl} via pure CDP`;
-      }
-      renderTelemetryDeck();
-
-      await new Promise((r) => setTimeout(r, 300));
-      for (const p of personas) {
-        p.currentStep = 4;
-        p.stepDetail = `Injecting credentials for ${p.username} via human Bézier trajectory`;
-      }
-      renderTelemetryDeck();
-
-      await new Promise((r) => setTimeout(r, 320));
-      for (const p of personas) {
-        p.currentStep = 5;
-        p.status = "success";
-        p.stepDetail = "Authenticated. Cookie jar sealed.";
-
-        p.cookies = [
-          {
-            name: "session_id",
-            value: `sess_${p.username}_${Math.random().toString(36).substring(2, 8)}`,
-            domain: "seleniumbase.io",
+      const report = await api("/api/v1/multi_login/run", {
+        method: "POST",
+        body: JSON.stringify({
+          target_url: targetUrl,
+          selectors: {
+            username: $("#ml-user-sel")?.value.trim() || undefined,
+            password: $("#ml-pass-sel")?.value.trim() || undefined,
+            submit: $("#ml-btn-sel")?.value.trim() || undefined,
           },
-          {
-            name: "csrf_token",
-            value: `csrf_${Math.random().toString(16).substring(2, 10)}`,
-            domain: "seleniumbase.io",
-          },
-          {
-            name: "user_role",
-            value: p.role,
-            domain: "seleniumbase.io",
-          },
-          {
-            name: "auth_signature",
-            value: `sig_hmac_${p.username.substring(0, 4)}_${Math.random().toString(16).substring(2, 8)}`,
-            domain: "seleniumbase.io",
-          },
-        ];
-        p.cookiesCount = p.cookies.length;
-      }
-      renderTelemetryDeck();
-      renderPairwiseVerification();
+          accounts: personas.map((p) => ({
+            name: p.name,
+            profile_id: p.profileId || undefined,
+            username: p.username || undefined,
+            password: p.password || undefined,
+          })),
+        }),
+      });
 
-      setStatus("All concurrent login flows authenticated with 100% context isolation.");
+      lastMultiLoginReport = report;
+      const contexts = report?.contexts || [];
+      for (let i = 0; i < personas.length; i++) {
+        const p = personas[i];
+        const ctx = contexts[i] || contexts.find((c) => c.account_name === p.name);
+        if (!ctx) continue;
+        p.contextId = ctx.context_id || null;
+        p.cookies = ctx.cookies || [];
+        p.cookiesCount = ctx.cookies_count ?? p.cookies.length;
+        p.partitionDigest = ctx.partition_digest || null;
+        if (ctx.error) {
+          p.status = "error";
+          p.currentStep = 4;
+          p.stepDetail = ctx.error;
+        } else {
+          p.status = "success";
+          p.currentStep = 5;
+          p.stepDetail = ctx.authenticated
+            ? `Submitted credentials & sealed ${p.cookiesCount} cookie(s)`
+            : `Navigated & read ${p.cookiesCount} cookie(s)`;
+        }
+      }
+
+      renderTelemetryDeck();
+      renderPairwiseVerification(report);
+
       const banner = $("#ml-isolation-banner");
-      if (banner) banner.style.display = "flex";
+      if (banner) {
+        banner.style.display = "flex";
+        const span = banner.querySelector("span");
+        if (span) {
+          span.textContent = report.isolated
+            ? `Context Isolation Verified (${report.cookies_count} cookies across ${contexts.length} contexts in ${report.elapsed_ms}ms)`
+            : `Isolation Check Reported Issues (${report.errors?.length || 0} error(s))`;
+        }
+      }
+      setStatus(
+        report.isolated
+          ? `Multi-login complete: ${contexts.length} isolated contexts, ${report.cookies_count} cookies (${report.elapsed_ms}ms).`
+          : `Multi-login finished with ${report.errors?.length || 0} error(s) in ${report.elapsed_ms}ms.`,
+      );
       refreshSessions();
     } catch (e) {
+      for (const p of personas) {
+        p.status = "error";
+        p.currentStep = 1;
+        p.stepDetail = String(e);
+      }
+      renderTelemetryDeck();
       setStatus(`Multi-login error: ${e}`);
     } finally {
       launchBtn.disabled = false;
@@ -1336,12 +1654,24 @@ function initMultiLogin() {
   });
 
   $("#ml-btn-verify")?.addEventListener("click", () => {
-    renderPairwiseVerification();
-    setStatus("Cross-context cookie assertion: Verified 0 shared session tokens across all active profiles.");
+    if (!lastMultiLoginReport) {
+      setStatus("Run Concurrent Sessions first to inspect real context cookies.");
+      return;
+    }
+    renderPairwiseVerification(lastMultiLoginReport);
+    setStatus(
+      lastMultiLoginReport.isolated
+        ? "Cross-context cookie assertion: Verified 0 shared tokens across all isolated contexts."
+        : "Cross-context cookie assertion: Isolation issues detected; inspect matrix below.",
+    );
   });
 
   $("#ml-btn-pairwise-reverify")?.addEventListener("click", () => {
-    renderPairwiseVerification();
-    setStatus("Pairwise verification matrix updated: All context pairs confirmed 100% isolated.");
+    if (!lastMultiLoginReport) {
+      setStatus("Run Concurrent Sessions first to inspect real context cookies.");
+      return;
+    }
+    renderPairwiseVerification(lastMultiLoginReport);
+    setStatus("Pairwise verification matrix updated from latest Pure CDP run.");
   });
 }

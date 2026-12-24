@@ -1,16 +1,30 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use seleniumbase_rs_stealth::identity::{Fingerprint, OsType};
 
+use crate::auth::{SessionSigner, StoredAuth};
 use crate::models::{
-    Folder, Profile, RandomizeRequest, Randomized, SessionInfo, StorageStatus, Tag,
+    Bookmark, BookmarkImportItem, Folder, Profile, RandomizeRequest, Randomized, SessionInfo,
+    StorageStatus, Tag, Workspace,
 };
 use crate::session::Session;
-use crate::storage::{Opened, ProfileStorage, StorageError, StorageState, ensure_default_folder};
+use crate::storage::{
+    Opened, ProfileStorage, StorageError, StorageState, ensure_default_folder,
+    ensure_default_workspace,
+};
+
+/// Handle for cancelling and aborting an in-flight script runner task.
+#[derive(Debug)]
+pub struct ScriptTaskHandle {
+    pub cancel: watch::Sender<bool>,
+    pub abort: AbortHandle,
+}
 
 pub struct AppState {
     pub profiles: Mutex<Vec<Profile>>,
@@ -18,6 +32,12 @@ pub struct AppState {
     pub session_info: Mutex<HashMap<String, SessionInfo>>,
     pub tags: Mutex<Vec<Tag>>,
     pub folders: Mutex<Vec<Folder>>,
+    pub workspaces: Mutex<Vec<Workspace>>,
+    pub bookmarks: Mutex<Vec<Bookmark>>,
+    pub auth: Mutex<StoredAuth>,
+    pub session_signer: SessionSigner,
+    pub script_tasks: Mutex<HashMap<String, ScriptTaskHandle>>,
+    pub browser_cores_dir: Option<PathBuf>,
     /// Shared secret the local REST API requires on every request.
     ///
     /// The API listens on loopback, but any web page the user visits can also
@@ -27,6 +47,50 @@ pub struct AppState {
     pub api_token: String,
     /// Where profiles, tags and folders are kept.
     pub storage: StorageState,
+}
+
+/// Errors returned while validating or persisting bookmarks.
+#[derive(Debug)]
+pub enum BookmarkError {
+    Invalid(String),
+    InvalidUrl {
+        url: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    NotFound(String),
+    Persist(PersistError),
+}
+
+impl fmt::Display for BookmarkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) | Self::NotFound(msg) => f.write_str(msg),
+            Self::InvalidUrl { url, source } => write!(f, "Invalid bookmark URL {url:?}: {source}"),
+            Self::Persist(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for BookmarkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidUrl { source, .. } => Some(source.as_ref()),
+            Self::Persist(error) => Some(error),
+            Self::Invalid(_) | Self::NotFound(_) => None,
+        }
+    }
+}
+
+impl From<PersistError> for BookmarkError {
+    fn from(error: PersistError) -> Self {
+        Self::Persist(error)
+    }
+}
+
+impl From<StorageError> for BookmarkError {
+    fn from(error: StorageError) -> Self {
+        Self::Persist(PersistError::from(error))
+    }
 }
 
 /// Why a change could not be saved.
@@ -65,16 +129,36 @@ impl AppState {
         })
     }
 
+    /// Ephemeral state with a dedicated managed browser cores directory for tests.
+    #[cfg(test)]
+    pub fn with_cores_dir(cores_dir: PathBuf) -> Self {
+        let mut state = Self::new();
+        state.browser_cores_dir = Some(cores_dir);
+        state
+    }
+
     /// State backed by an opened store, holding what it loaded.
     pub fn from_opened(opened: Opened) -> Self {
         let mut folders = opened.data.folders;
         ensure_default_folder(&mut folders);
+        let mut workspaces = opened.data.workspaces;
+        ensure_default_workspace(&mut workspaces);
+        let browser_cores_dir = match &opened.state {
+            StorageState::Ready { storage, .. } => Some(storage.data_dir().join("browser_cores")),
+            _ => None,
+        };
         Self {
             profiles: Mutex::new(opened.data.profiles),
             sessions: Mutex::new(HashMap::new()),
             session_info: Mutex::new(HashMap::new()),
             tags: Mutex::new(opened.data.tags),
             folders: Mutex::new(folders),
+            workspaces: Mutex::new(workspaces),
+            bookmarks: Mutex::new(opened.data.bookmarks),
+            auth: Mutex::new(opened.data.auth.unwrap_or_default()),
+            session_signer: SessionSigner::generate(),
+            script_tasks: Mutex::new(HashMap::new()),
+            browser_cores_dir,
             api_token: generate_api_token(),
             storage: opened.state,
         }
@@ -139,6 +223,94 @@ impl AppState {
             storage.put_profile(&profile).await?;
         }
         *slot = profile;
+        Ok(true)
+    }
+
+    /// Persists captured Pure CDP session cookies and origin `localStorage` back into the profile vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistError`] if the vault is unavailable or fails to write.
+    pub async fn persist_session_snapshot(
+        &self,
+        profile_id: &str,
+        snapshot: crate::session::SessionSnapshot,
+    ) -> Result<bool, PersistError> {
+        let storage = self.writer()?;
+        let mut profiles = self.profiles.lock().await;
+        let Some(slot) = profiles.iter_mut().find(|p| p.id == profile_id) else {
+            return Ok(false);
+        };
+        let mut updated = slot.clone();
+        if !snapshot.cookies.is_empty() || !updated.cookies.is_empty() {
+            updated.cookies = snapshot.cookies;
+        }
+        for (origin, entries) in snapshot.local_storage {
+            if entries.is_empty() {
+                updated.local_storage.remove(&origin);
+            } else {
+                updated.local_storage.insert(origin, entries);
+            }
+        }
+        if let Some(storage) = storage {
+            storage.put_profile(&updated).await?;
+        }
+        *slot = updated;
+        Ok(true)
+    }
+
+    /// Removes `session_id` from active tracking, snapshots any live Pure CDP
+    /// cookies and origin `localStorage` back to the profile vault, and closes
+    /// the browser session. Returns `Ok(false)` when no active session matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::session::SessionError`] if closing the underlying
+    /// browser session fails.
+    pub async fn close_session(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, crate::session::SessionError> {
+        let mut session = {
+            let mut sessions = self.sessions.lock().await;
+            let Some(session) = sessions.remove(session_id) else {
+                self.session_info.lock().await.remove(session_id);
+                return Ok(false);
+            };
+            session
+        };
+        let profile_id = self
+            .session_info
+            .lock()
+            .await
+            .remove(session_id)
+            .map(|info| info.profile_id);
+
+        if let Some(ref pid) = profile_id {
+            match session.snapshot_state().await {
+                Ok(Some(snapshot)) => {
+                    if let Err(error) = self.persist_session_snapshot(pid, snapshot).await {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            profile_id = %pid,
+                            error = %error,
+                            "failed to persist Pure CDP session snapshot"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        profile_id = %pid,
+                        error = %error,
+                        "failed to snapshot Pure CDP session state before closing"
+                    );
+                }
+            }
+        }
+
+        session.quit().await?;
         Ok(true)
     }
 
@@ -267,6 +439,174 @@ impl AppState {
         }
         folders.remove(at);
         Ok(true)
+    }
+
+    /// Tracks an active script runner task for cancellation/abort via `script_runner/stop`.
+    pub async fn register_script_task(
+        &self,
+        task_id: String,
+        cancel: watch::Sender<bool>,
+        abort: AbortHandle,
+    ) {
+        self.script_tasks
+            .lock()
+            .await
+            .insert(task_id, ScriptTaskHandle { cancel, abort });
+    }
+
+    /// Removes a finished or cancelled script runner task from tracking.
+    pub async fn unregister_script_task(&self, task_id: &str) {
+        self.script_tasks.lock().await.remove(task_id);
+    }
+
+    /// Cancels and aborts either the named script task or all active script tasks.
+    pub async fn stop_script_tasks(&self, task_id: Option<&str>) -> usize {
+        let handles: Vec<ScriptTaskHandle> = {
+            let mut tasks = self.script_tasks.lock().await;
+            if let Some(id) = task_id {
+                tasks.remove(id).into_iter().collect()
+            } else {
+                tasks.drain().map(|(_, handle)| handle).collect()
+            }
+        };
+        let count = handles.len();
+        for handle in handles {
+            let _ = handle.cancel.send(true);
+            handle.abort.abort();
+        }
+        count
+    }
+
+    /// Persists a new workspace to the vault (when open) and adds it to in-memory state.
+    pub async fn add_workspace(&self, workspace: Workspace) -> Result<(), PersistError> {
+        let storage = self.writer()?;
+        let mut workspaces = self.workspaces.lock().await;
+        if workspaces
+            .iter()
+            .any(|existing| existing.id == workspace.id)
+        {
+            return Err(PersistError::Failed(format!(
+                "a workspace with the id {} already exists",
+                workspace.id
+            )));
+        }
+        if let Some(storage) = storage {
+            storage.put_workspace(&workspace).await?;
+        }
+        workspaces.push(workspace);
+        Ok(())
+    }
+
+    /// Validates and persists imported bookmarks, returning the stored bookmarks.
+    pub async fn import_bookmarks(
+        &self,
+        default_profile_id: Option<&str>,
+        items: Vec<BookmarkImportItem>,
+    ) -> Result<Vec<Bookmark>, BookmarkError> {
+        let storage = self.writer()?;
+        let profile_ids: std::collections::HashSet<String> = {
+            let profiles = self.profiles.lock().await;
+            profiles.iter().map(|p| p.id.clone()).collect()
+        };
+
+        let mut validated = Vec::with_capacity(items.len());
+        for item in items {
+            let profile_id = item
+                .profile_id
+                .as_deref()
+                .or(default_profile_id)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    BookmarkError::Invalid("Bookmark must specify a valid profile_id".to_owned())
+                })?
+                .to_owned();
+            if !profile_ids.contains(&profile_id) {
+                return Err(BookmarkError::NotFound(format!(
+                    "Profile not found: {profile_id}"
+                )));
+            }
+            let title = item.title.trim();
+            if title.is_empty() {
+                return Err(BookmarkError::Invalid(
+                    "Bookmark title must not be empty".to_owned(),
+                ));
+            }
+            let url = item.url.trim();
+            let parsed = reqwest::Url::parse(url).map_err(|error| BookmarkError::InvalidUrl {
+                url: url.to_owned(),
+                source: Box::new(error),
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(BookmarkError::Invalid(format!(
+                    "Bookmark URL must use http or https: {url:?}"
+                )));
+            }
+            let id = item
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map_or_else(|| Uuid::new_v4().to_string(), ToOwned::to_owned);
+            let folder = item
+                .folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(ToOwned::to_owned);
+            validated.push(Bookmark {
+                id,
+                profile_id,
+                title: title.to_owned(),
+                url: parsed.to_string(),
+                folder,
+            });
+        }
+
+        let mut bookmarks = self.bookmarks.lock().await;
+        for bookmark in &validated {
+            if let Some(storage) = storage {
+                storage.put_bookmark(bookmark).await?;
+            }
+            if let Some(slot) = bookmarks
+                .iter_mut()
+                .find(|existing| existing.id == bookmark.id)
+            {
+                *slot = bookmark.clone();
+            } else {
+                bookmarks.push(bookmark.clone());
+            }
+        }
+        Ok(validated)
+    }
+
+    /// Returns stored bookmarks, optionally filtered to `profile_id`.
+    pub async fn export_bookmarks(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<Bookmark>, PersistError> {
+        self.ensure_storage()?;
+        let bookmarks = self.bookmarks.lock().await;
+        let filter = profile_id.map(str::trim).filter(|id| !id.is_empty());
+        Ok(match filter {
+            Some(pid) => bookmarks
+                .iter()
+                .filter(|b| b.profile_id == pid)
+                .cloned()
+                .collect(),
+            None => bookmarks.clone(),
+        })
+    }
+
+    /// Persists updated authentication state (user credentials / TOTP secret) to the vault.
+    pub async fn save_auth(&self, auth: StoredAuth) -> Result<(), PersistError> {
+        let storage = self.writer()?;
+        let mut slot = self.auth.lock().await;
+        if let Some(storage) = storage {
+            storage.put_auth(&auth).await?;
+        }
+        *slot = auth;
+        Ok(())
     }
 }
 
@@ -522,5 +862,154 @@ mod tests {
         assert_eq!(state.delete_profile("p").await, Err(unavailable));
         assert!(state.profiles.lock().await.is_empty());
         assert!(!state.storage_status().ok);
+    }
+
+    #[tokio::test]
+    async fn script_task_stop_cancels_and_aborts_active_tasks() {
+        let state = AppState::new();
+        let (tx1, mut rx1) = watch::channel(false);
+        let handle1 = tokio::spawn(std::future::pending::<()>());
+        let (tx2, mut rx2) = watch::channel(false);
+        let handle2 = tokio::spawn(std::future::pending::<()>());
+
+        state
+            .register_script_task("task-1".into(), tx1, handle1.abort_handle())
+            .await;
+        state
+            .register_script_task("task-2".into(), tx2, handle2.abort_handle())
+            .await;
+
+        assert_eq!(state.stop_script_tasks(Some("unknown")).await, 0);
+        assert_eq!(state.stop_script_tasks(Some("task-1")).await, 1);
+        assert!(*rx1.borrow_and_update());
+        assert!(handle1.await.unwrap_err().is_cancelled());
+        assert!(!*rx2.borrow());
+
+        assert_eq!(state.stop_script_tasks(None).await, 1);
+        assert!(*rx2.borrow_and_update());
+        assert!(handle2.await.unwrap_err().is_cancelled());
+        assert_eq!(state.stop_script_tasks(None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn bookmarks_and_workspaces_persist_in_vault_and_reject_bad_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = vault_state(dir.path()).await;
+        state
+            .add_profile(new_profile("p1", "Profile 1"))
+            .await
+            .unwrap();
+
+        let ws = Workspace {
+            id: "ws-1".into(),
+            name: "Research".into(),
+        };
+        state.add_workspace(ws.clone()).await.unwrap();
+
+        let imported = state
+            .import_bookmarks(
+                Some("p1"),
+                vec![BookmarkImportItem {
+                    id: Some("bm-1".into()),
+                    profile_id: None,
+                    title: "Example".into(),
+                    url: "https://example.com".into(),
+                    folder: Some("General".into()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(imported.len(), 1);
+
+        let bad_url = state
+            .import_bookmarks(
+                Some("p1"),
+                vec![BookmarkImportItem {
+                    id: None,
+                    profile_id: None,
+                    title: "XSS".into(),
+                    url: "javascript:alert(1)".into(),
+                    folder: None,
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_url, BookmarkError::Invalid(_)));
+
+        drop(state);
+        let reopened = vault_state(dir.path()).await;
+        assert!(reopened.workspaces.lock().await.contains(&ws));
+        let exported = reopened.export_bookmarks(Some("p1")).await.unwrap();
+        assert_eq!(exported, imported);
+    }
+
+    #[tokio::test]
+    async fn close_session_persists_pure_cdp_cookies_into_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = vault_state(dir.path()).await;
+        let profile: Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-cdp",
+            "name": "Direct CDP",
+            "engine": "PureCdp",
+            "headless": true
+        }))
+        .unwrap();
+        state.add_profile(profile.clone()).await.unwrap();
+
+        let (browser, mock) = seleniumbase_rs::sb_cdp::Browser::new_mocked();
+        mock.reply(
+            "Target.createBrowserContext",
+            serde_json::json!({ "browserContextId": "CTX_PERSIST" }),
+        );
+        mock.reply(
+            "Target.getTargetInfo",
+            serde_json::json!({ "targetInfo": { "browserContextId": "CTX_PERSIST" } }),
+        );
+        mock.reply(
+            "Network.getAllCookies",
+            serde_json::json!({
+                "cookies": [{
+                    "name": "auth",
+                    "value": "persisted-jwt",
+                    "domain": "example.com",
+                    "path": "/",
+                    "httpOnly": true,
+                    "secure": true,
+                    "sameSite": "Lax"
+                }]
+            }),
+        );
+
+        let config = crate::models::build_config(&profile).unwrap();
+        let cdp_session =
+            crate::session::PureCdpSession::start_for_browser(browser, &profile, &config, None)
+                .await
+                .unwrap();
+        let sid = make_session_id();
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(sid.clone(), Session::PureCdp(Box::new(cdp_session)));
+        state.session_info.lock().await.insert(
+            sid.clone(),
+            SessionInfo {
+                session_id: sid.clone(),
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                container_url: String::new(),
+                engine: crate::models::Engine::PureCdp,
+            },
+        );
+
+        assert!(state.close_session(&sid).await.unwrap());
+        drop(state);
+
+        let reopened = vault_state(dir.path()).await;
+        let profiles = reopened.profiles.lock().await;
+        let saved = profiles.iter().find(|p| p.id == "p-cdp").unwrap();
+        assert_eq!(saved.cookies.len(), 1);
+        assert_eq!(saved.cookies[0].name, "auth");
+        assert_eq!(saved.cookies[0].value, "persisted-jwt");
     }
 }

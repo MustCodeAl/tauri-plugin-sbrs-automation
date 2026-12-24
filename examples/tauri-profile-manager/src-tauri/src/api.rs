@@ -16,9 +16,18 @@ use uuid::Uuid;
 
 use seleniumbase_rs_stealth::identity::profile_payloads::ProfileParams;
 
+use crate::auth::{
+    AuthError, SESSION_TTL_SECS, StoredTotp, StoredUser, build_otpauth_uri, current_unix_secs,
+    decode_base32, generate_totp_secret, hash_password, verify_password, verify_totp_at,
+};
+use crate::browser_cores::{
+    BrowserCoreError, delete_managed_core, discover_system_cores_async, download_core,
+    list_managed_cores, register_local_core, validate_core_id,
+};
 use crate::models::*;
+use crate::multi_login::{MultiLoginError, MultiLoginRequest, run_multi_login, validate_request};
 use crate::session::{LaunchError, Session};
-use crate::store::{AppState, PersistError, make_session_id};
+use crate::store::{AppState, BookmarkError, PersistError, make_session_id};
 
 #[derive(Debug)]
 struct ApiErrorInner {
@@ -113,6 +122,60 @@ impl From<PersistError> for ApiErrorResponse {
     }
 }
 
+impl From<AuthError> for ApiErrorResponse {
+    fn from(error: AuthError) -> Self {
+        let (status, code) = match error {
+            AuthError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "INVALID_INPUT"),
+            AuthError::TotpNotSetup => (StatusCode::BAD_REQUEST, "TOTP_NOT_SETUP"),
+            AuthError::InvalidCredentials => (StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS"),
+            AuthError::TotpRequired => (StatusCode::UNAUTHORIZED, "TOTP_REQUIRED"),
+            AuthError::InvalidTotpCode => (StatusCode::UNAUTHORIZED, "INVALID_TOTP"),
+            AuthError::InvalidToken => (StatusCode::UNAUTHORIZED, "INVALID_TOKEN"),
+            AuthError::ExpiredToken => (StatusCode::UNAUTHORIZED, "EXPIRED_TOKEN"),
+            AuthError::RandomFailed | AuthError::ClockError => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "AUTH_FAILED")
+            }
+        };
+        Self::with_source(status, code, "", error)
+    }
+}
+
+impl From<BrowserCoreError> for ApiErrorResponse {
+    fn from(error: BrowserCoreError) -> Self {
+        let (status, code) = match error {
+            BrowserCoreError::InvalidId(_) => (StatusCode::BAD_REQUEST, "INVALID_CORE_ID"),
+            BrowserCoreError::InvalidPath(_) => (StatusCode::BAD_REQUEST, "INVALID_CORE_PATH"),
+            BrowserCoreError::InvalidUrl { .. } => (StatusCode::BAD_REQUEST, "INVALID_CORE_URL"),
+            BrowserCoreError::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN_CORE_OP"),
+            BrowserCoreError::NotFound(_) => (StatusCode::NOT_FOUND, "CORE_NOT_FOUND"),
+            BrowserCoreError::Unavailable(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "CORES_UNAVAILABLE")
+            }
+            BrowserCoreError::BadStatus { .. } | BrowserCoreError::Http(_) => {
+                (StatusCode::BAD_GATEWAY, "CORE_DOWNLOAD_FAILED")
+            }
+            BrowserCoreError::Io(_) | BrowserCoreError::Serde(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "CORE_STORAGE_FAILED")
+            }
+        };
+        Self::with_source(status, code, "", error)
+    }
+}
+
+impl From<BookmarkError> for ApiErrorResponse {
+    fn from(error: BookmarkError) -> Self {
+        match error {
+            BookmarkError::Invalid(_) | BookmarkError::InvalidUrl { .. } => {
+                Self::with_source(StatusCode::BAD_REQUEST, "INVALID_BOOKMARK", "", error)
+            }
+            BookmarkError::NotFound(_) => {
+                Self::with_source(StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND", "", error)
+            }
+            BookmarkError::Persist(persist) => Self::from(persist),
+        }
+    }
+}
+
 pub type ApiResult = Result<HttpResponse, ApiErrorResponse>;
 
 const CORS_PREFLIGHT_MAX_AGE_SECS: usize = 600;
@@ -178,12 +241,14 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(delete_browser_core)
         .service(stop_all)
         .service(workspaces)
+        .service(workspace_create)
         .service(user_signin)
         .service(user_refresh_token)
         .service(bookmarks_export)
         .service(bookmarks_import)
         .service(twofa_setup)
-        .service(twofa_enable);
+        .service(twofa_enable)
+        .service(multi_login_run);
 }
 
 /// Origins the app's own window is served from (`tauri://localhost` on macOS/Linux/iOS,
@@ -521,6 +586,31 @@ async fn profile_update(
             }
         }
     }
+    if let Some(dir_value) = payload.get("user_data_dir") {
+        if dir_value.is_null() {
+            profile.user_data_dir = None;
+        } else if let Some(raw) = dir_value.as_str() {
+            let trimmed = raw.trim();
+            profile.user_data_dir =
+                (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+        } else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "Invalid user_data_dir: expected a string or null",
+            );
+        }
+    }
+    if let Some(rules_value) = payload.get("referrer_rules") {
+        match serde_json::from_value::<Vec<ReferrerRule>>(rules_value.clone()) {
+            Ok(rules) => profile.referrer_rules = rules,
+            Err(error) => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid referrer_rules: {error}"),
+                );
+            }
+        }
+    }
     profile.validate()?;
     state.update_profile(profile.clone()).await?;
     ok(profile)
@@ -626,24 +716,30 @@ async fn profile_stop(state: web::Data<Arc<AppState>>, path: web::Path<String>) 
     let Some(session_id) = session_id else {
         return err(StatusCode::NOT_FOUND, "No active session for profile");
     };
-    // Take the session out before closing it, so closing a slow browser does
-    // not hold up every other session.
-    let session = state.sessions.lock().await.remove(&session_id);
-    state.session_info.lock().await.remove(&session_id);
-    let mut session = session.ok_or_else(|| {
-        ApiErrorResponse::new(StatusCode::NOT_FOUND, "NOT_FOUND", "Session not found")
-    })?;
-    session.quit().await.map_err(|error| {
+    let found = state.close_session(&session_id).await.map_err(|error| {
         ApiErrorResponse::with_source(StatusCode::INTERNAL_SERVER_ERROR, "QUIT_FAILED", "", error)
     })?;
+    if !found {
+        return err(StatusCode::NOT_FOUND, "Session not found");
+    }
     info!(session_id = %session_id, "stopped profile via api");
     ok_msg(json!({ "stopped": true }), "Profile stopped")
 }
 
 #[post("/api/v1/profiles/{id}/clone")]
-async fn profile_clone(state: web::Data<Arc<AppState>>, path: web::Path<String>) -> ApiResult {
+async fn profile_clone(
+    state: web::Data<Arc<AppState>>,
+    path: web::Path<String>,
+    body: web::Bytes,
+) -> ApiResult {
     let id = path.into_inner();
     state.ensure_storage()?;
+    let request = if body.iter().all(u8::is_ascii_whitespace) {
+        CloneProfileRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| bad_request_source("Invalid clone request", error))?
+    };
     let source = state
         .profiles
         .lock()
@@ -655,7 +751,12 @@ async fn profile_clone(state: web::Data<Arc<AppState>>, path: web::Path<String>)
         return err(StatusCode::NOT_FOUND, "Profile not found");
     };
     clone.id = Uuid::new_v4().to_string();
-    clone.name = format!("{} (clone)", clone.name);
+    clone.name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| format!("{} (clone)", clone.name), ToOwned::to_owned);
     state.add_profile(clone.clone()).await?;
     info!(source_id = %id, clone_id = %clone.id, "cloned profile via api");
     ok_msg(clone, "Profile cloned")
@@ -736,6 +837,7 @@ async fn profile_import(state: web::Data<Arc<AppState>>, payload: web::Json<Valu
                 params.folder_id.clone()
             },
             cookies: vec![],
+            local_storage: std::collections::BTreeMap::new(),
             external_profile: Some(params),
             fingerprint: None,
             user_data_dir: None,
@@ -1048,15 +1150,18 @@ async fn screen_resolution() -> ApiResult {
     )
 }
 
-#[post("/api/v1/script_runner/start")]
-async fn script_runner_start(
-    state: web::Data<Arc<AppState>>,
-    payload: web::Json<RunScriptRequest>,
-) -> ApiResult {
-    let payload = payload.into_inner();
-    state.ensure_storage()?;
+async fn run_script_batch(
+    state: Arc<AppState>,
+    payload: RunScriptRequest,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> (Vec<Value>, bool) {
     let mut results = Vec::new();
+    let mut cancelled = false;
     for profile_id in &payload.profile_ids {
+        if *cancel_rx.borrow() {
+            cancelled = true;
+            break;
+        }
         let profile = {
             let profiles = state.profiles.lock().await;
             profiles
@@ -1065,902 +1170,434 @@ async fn script_runner_start(
                 .cloned()
         };
         let Some(profile) = profile else { continue };
-        let mut session = match Session::launch(&profile, None).await {
+        let launch_result = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                break;
+            }
+            launched = Session::launch(&profile, None) => launched,
+        };
+        let mut session = match launch_result {
             Ok(session) => session,
             Err(error) => {
                 results.push(json!({ "profile_id": profile_id, "error": error.to_string() }));
                 continue;
             }
         };
-        let result = match session.execute_script(&payload.script).await {
-            Ok(output) => output,
-            Err(error) => error.to_string(),
+        let exec_result = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                None
+            }
+            output = session.execute_script(&payload.script) => Some(output),
         };
-        results.push(json!({ "profile_id": profile_id, "result": result }));
+        if let Some(output) = exec_result {
+            let result = match output {
+                Ok(value) => value,
+                Err(error) => error.to_string(),
+            };
+            results.push(json!({ "profile_id": profile_id, "result": result }));
+        }
         if let Err(error) = session.quit().await {
             tracing::warn!(profile_id = %profile_id, error = %error, "failed to quit script runner session");
         }
+        if cancelled {
+            break;
+        }
     }
-    ok_msg(json!({ "results": results }), "Script runner started")
+    (results, cancelled)
+}
+
+#[post("/api/v1/script_runner/start")]
+async fn script_runner_start(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<RunScriptRequest>,
+) -> ApiResult {
+    let payload = payload.into_inner();
+    state.ensure_storage()?;
+
+    let task_id = Uuid::new_v4().to_string();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let join_handle = tokio::spawn(run_script_batch(
+        Arc::clone(state.get_ref()),
+        payload,
+        cancel_rx,
+    ));
+    state
+        .register_script_task(task_id.clone(), cancel_tx, join_handle.abort_handle())
+        .await;
+
+    let outcome = join_handle.await;
+    state.unregister_script_task(&task_id).await;
+
+    match outcome {
+        Ok((results, cancelled)) => ok_msg(
+            json!({ "task_id": task_id, "cancelled": cancelled, "results": results }),
+            if cancelled {
+                "Script runner cancelled"
+            } else {
+                "Script runner completed"
+            },
+        ),
+        Err(join_error) if join_error.is_cancelled() => ok_msg(
+            json!({ "task_id": task_id, "cancelled": true, "results": [] }),
+            "Script runner cancelled",
+        ),
+        Err(join_error) => Err(internal_source(join_error)),
+    }
 }
 
 #[post("/api/v1/script_runner/stop")]
-async fn script_runner_stop() -> ApiResult {
-    ok_msg(json!({ "stopped": true }), "Script runner stopped")
-}
-
-#[get("/api/v1/browser_cores")]
-async fn browser_core_list() -> ApiResult {
+async fn script_runner_stop(
+    state: web::Data<Arc<AppState>>,
+    payload: Option<web::Json<StopScriptRequest>>,
+) -> ApiResult {
+    let task_id = payload
+        .and_then(|body| body.into_inner().task_id)
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    let cancelled_count = state.stop_script_tasks(task_id.as_deref()).await;
+    let stopped = cancelled_count > 0;
+    let message = if stopped {
+        "Script runner stopped"
+    } else {
+        "No active script runner tasks"
+    };
     ok_msg(
-        json!({ "cores": ["chrome-120", "chrome-121", "chrome-122"] }),
-        "",
+        json!({ "stopped": stopped, "cancelled_count": cancelled_count }),
+        message,
     )
 }
 
+#[get("/api/v1/browser_cores")]
+async fn browser_core_list(state: web::Data<Arc<AppState>>) -> ApiResult {
+    let mut cores = discover_system_cores_async().await;
+    if let Some(cores_dir) = &state.browser_cores_dir {
+        cores.extend(list_managed_cores(cores_dir).await?);
+    }
+    ok_msg(json!({ "cores": cores }), "")
+}
+
 #[post("/api/v1/load_browser_core")]
-async fn load_browser_core() -> ApiResult {
-    ok_msg(json!({ "message": "Download started" }), "")
+async fn load_browser_core(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<LoadBrowserCoreRequest>,
+) -> ApiResult {
+    let payload = payload.into_inner();
+    let Some(cores_dir) = &state.browser_cores_dir else {
+        return Err(ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CORES_UNAVAILABLE",
+            "Managed browser cores directory is unavailable",
+        ));
+    };
+    let system_cores = discover_system_cores_async().await;
+    if let Some(path) = payload.path.as_deref() {
+        let core = register_local_core(
+            cores_dir,
+            &system_cores,
+            &payload.id,
+            payload.kind.as_deref(),
+            path,
+        )
+        .await?;
+        return ok_msg(json!({ "core": core }), "Browser core registered");
+    }
+    if let Some(url) = payload.url.as_deref() {
+        let core = download_core(
+            cores_dir,
+            &system_cores,
+            &payload.id,
+            payload.kind.as_deref(),
+            url,
+        )
+        .await?;
+        return ok_msg(json!({ "core": core }), "Browser core downloaded");
+    }
+    err(
+        StatusCode::BAD_REQUEST,
+        "Provide either a local binary `path` or a download `url`",
+    )
 }
 
 #[delete("/api/v1/delete_browser_core")]
-async fn delete_browser_core() -> ApiResult {
-    ok_msg(json!({ "message": "" }), "")
+async fn delete_browser_core(
+    state: web::Data<Arc<AppState>>,
+    payload: Option<web::Json<DeleteBrowserCoreRequest>>,
+    query: web::Query<HashMap<String, String>>,
+) -> ApiResult {
+    let raw_id = payload
+        .map(|body| body.into_inner().id)
+        .or_else(|| query.get("id").cloned())
+        .ok_or_else(|| {
+            ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_CORE_ID",
+                "Missing browser core id",
+            )
+        })?;
+    let id = validate_core_id(&raw_id)?.to_owned();
+    let system_cores = discover_system_cores_async().await;
+    if system_cores.iter().any(|core| core.id == id) {
+        return Err(BrowserCoreError::Forbidden(format!(
+            "Cannot delete system-installed browser core {id:?}"
+        ))
+        .into());
+    }
+    let Some(cores_dir) = &state.browser_cores_dir else {
+        return Err(ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CORES_UNAVAILABLE",
+            "Managed browser cores directory is unavailable",
+        ));
+    };
+    delete_managed_core(cores_dir, &system_cores, &id).await?;
+    ok_msg(json!({ "deleted": true, "id": id }), "Browser core removed")
 }
 
 #[get("/api/v1/stop_all")]
 async fn stop_all(state: web::Data<Arc<AppState>>) -> ApiResult {
     let ids: Vec<String> = state.sessions.lock().await.keys().cloned().collect();
     for id in ids {
-        // Close each session without holding the lock, so one slow browser
-        // does not block the rest.
-        let session = state.sessions.lock().await.remove(&id);
-        if let Some(mut session) = session
-            && let Err(error) = session.quit().await
-        {
+        if let Err(error) = state.close_session(&id).await {
             tracing::warn!(session_id = %id, error = %error, "failed to quit session during stop_all");
         }
-        state.session_info.lock().await.remove(&id);
     }
     ok_msg(json!({ "stopped_all": true }), "All profiles stopped")
 }
 
 #[get("/api/v1/workspaces")]
-async fn workspaces() -> ApiResult {
-    ok_msg(
-        json!({ "workspaces": [{ "id": "default", "name": "Default Workspace" }] }),
-        "",
-    )
+async fn workspaces(state: web::Data<Arc<AppState>>) -> ApiResult {
+    state.ensure_storage()?;
+    let list = state.workspaces.lock().await.clone();
+    ok_msg(json!({ "workspaces": list }), "")
+}
+
+#[post("/api/v1/workspaces")]
+async fn workspace_create(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<CreateWorkspaceRequest>,
+) -> ApiResult {
+    let name = payload.into_inner().name;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "Workspace name must not be empty");
+    }
+    let workspace = Workspace {
+        id: Uuid::new_v4().to_string(),
+        name: trimmed.to_owned(),
+    };
+    state.add_workspace(workspace.clone()).await?;
+    ok_msg(workspace, "Workspace created")
 }
 
 #[post("/api/v1/user/signin")]
-async fn user_signin() -> ApiResult {
-    ok_msg(json!({ "token": "dummy-token", "expires_in": 1800 }), "")
+async fn user_signin(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<UserSigninRequest>,
+) -> ApiResult {
+    state.ensure_storage()?;
+    let payload = payload.into_inner();
+    let username = payload.username.trim();
+    if username.is_empty() || payload.password.is_empty() {
+        return Err(AuthError::InvalidInput("Username and password must not be empty").into());
+    }
+    let now = current_unix_secs()?;
+    let mut auth = state.auth.lock().await.clone();
+    let totp_enabled = if let Some(user) = &auth.user {
+        if user.username != username
+            || !verify_password(&payload.password, &user.salt_hex, &user.password_hash_hex)?
+        {
+            return Err(AuthError::InvalidCredentials.into());
+        }
+        let totp_enabled = auth.totp.as_ref().is_some_and(|totp| totp.enabled);
+        if let Some(totp) = auth.totp.as_ref().filter(|totp| totp.enabled) {
+            let code = payload
+                .totp_code
+                .as_deref()
+                .ok_or(AuthError::TotpRequired)?;
+            let secret = decode_base32(&totp.secret_base32)?;
+            if !verify_totp_at(&secret, code, now) {
+                return Err(AuthError::InvalidTotpCode.into());
+            }
+        }
+        totp_enabled
+    } else {
+        let (salt_hex, password_hash_hex) = hash_password(&payload.password)?;
+        auth.user = Some(StoredUser {
+            username: username.to_owned(),
+            salt_hex,
+            password_hash_hex,
+        });
+        state.save_auth(auth.clone()).await?;
+        auth.totp.as_ref().is_some_and(|totp| totp.enabled)
+    };
+
+    let token = state
+        .session_signer
+        .issue_token_at(username, now, SESSION_TTL_SECS)?;
+    ok_msg(
+        json!({
+            "token": token,
+            "expires_in": SESSION_TTL_SECS,
+            "username": username,
+            "totp_enabled": totp_enabled,
+        }),
+        "Signed in",
+    )
 }
 
 #[post("/api/v1/user/refresh_token")]
-async fn user_refresh_token() -> ApiResult {
-    ok_msg(json!({ "token": "dummy-token", "expires_in": 1800 }), "")
+async fn user_refresh_token(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<RefreshTokenRequest>,
+) -> ApiResult {
+    state.ensure_storage()?;
+    let now = current_unix_secs()?;
+    let claims = state
+        .session_signer
+        .verify_token_at(&payload.into_inner().token, now)?;
+    let user_matches = state
+        .auth
+        .lock()
+        .await
+        .user
+        .as_ref()
+        .is_some_and(|user| user.username == claims.sub);
+    if !user_matches {
+        return Err(AuthError::InvalidToken.into());
+    }
+    let token = state
+        .session_signer
+        .issue_token_at(&claims.sub, now, SESSION_TTL_SECS)?;
+    ok_msg(
+        json!({
+            "token": token,
+            "expires_in": SESSION_TTL_SECS,
+            "username": claims.sub,
+        }),
+        "Token refreshed",
+    )
 }
 
 #[post("/api/v1/bookmarks/export")]
-async fn bookmarks_export() -> ApiResult {
-    ok_msg(json!({ "bookmarks": [] }), "")
+async fn bookmarks_export(
+    state: web::Data<Arc<AppState>>,
+    payload: Option<web::Json<BookmarkExportRequest>>,
+) -> ApiResult {
+    let profile_id = payload.and_then(|body| body.into_inner().profile_id);
+    let bookmarks = state.export_bookmarks(profile_id.as_deref()).await?;
+    ok_msg(json!({ "bookmarks": bookmarks }), "")
 }
 
 #[post("/api/v1/bookmarks/import")]
-async fn bookmarks_import() -> ApiResult {
-    ok_msg(json!({ "imported": 0 }), "")
+async fn bookmarks_import(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<BookmarkImportRequest>,
+) -> ApiResult {
+    let payload = payload.into_inner();
+    let imported = state
+        .import_bookmarks(payload.profile_id.as_deref(), payload.bookmarks)
+        .await?;
+    ok_msg(
+        json!({ "imported": imported.len(), "bookmarks": imported }),
+        "Bookmarks imported",
+    )
 }
 
 #[post("/api/v1/2fa/setup")]
-async fn twofa_setup() -> ApiResult {
-    ok_msg(json!({ "secret": "DUMMYSECRET", "qr": "" }), "")
+async fn twofa_setup(
+    state: web::Data<Arc<AppState>>,
+    payload: Option<web::Json<TwoFaSetupRequest>>,
+) -> ApiResult {
+    state.ensure_storage()?;
+    let payload = payload.map(web::Json::into_inner).unwrap_or_default();
+    let (_, secret_base32) = generate_totp_secret()?;
+    let mut auth = state.auth.lock().await.clone();
+    let account = payload
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| auth.user.as_ref().map(|u| u.username.clone()))
+        .unwrap_or_else(|| "local-user".to_owned());
+    let issuer = payload
+        .issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SeleniumBase Profile Manager");
+    let otpauth_uri = build_otpauth_uri(issuer, &account, &secret_base32);
+    auth.totp = Some(StoredTotp {
+        secret_base32: secret_base32.clone(),
+        enabled: false,
+    });
+    state.save_auth(auth).await?;
+    ok_msg(
+        json!({ "secret": secret_base32, "otpauth_uri": otpauth_uri }),
+        "Two-factor setup initialized",
+    )
 }
 
 #[post("/api/v1/2fa/enable")]
-async fn twofa_enable() -> ApiResult {
-    ok_msg(json!({ "enabled": true }), "")
+async fn twofa_enable(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<TwoFaEnableRequest>,
+) -> ApiResult {
+    state.ensure_storage()?;
+    let code = payload.into_inner().code;
+    let mut auth = state.auth.lock().await.clone();
+    let Some(totp) = auth.totp.as_mut() else {
+        return Err(AuthError::TotpNotSetup.into());
+    };
+    let secret = decode_base32(&totp.secret_base32)?;
+    let now = current_unix_secs()?;
+    if !verify_totp_at(&secret, &code, now) {
+        return Err(AuthError::InvalidTotpCode.into());
+    }
+    totp.enabled = true;
+    state.save_auth(auth).await?;
+    ok_msg(
+        json!({ "enabled": true }),
+        "Two-factor authentication enabled",
+    )
+}
+
+impl From<MultiLoginError> for ApiErrorResponse {
+    fn from(error: MultiLoginError) -> Self {
+        match error {
+            MultiLoginError::InvalidInput { message, source } => Self {
+                inner: Box::new(ApiErrorInner {
+                    status: StatusCode::BAD_REQUEST,
+                    body: ApiResponse::err(ApiStatus::err("BAD_REQUEST", message)),
+                    source,
+                }),
+            },
+            MultiLoginError::BrowserLaunch(source) => Self::with_source(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "LAUNCH_FAILED",
+                "",
+                source,
+            ),
+        }
+    }
+}
+
+#[post("/api/v1/multi_login/run")]
+async fn multi_login_run(
+    state: web::Data<Arc<AppState>>,
+    payload: web::Json<MultiLoginRequest>,
+) -> ApiResult {
+    state.ensure_storage()?;
+    let profiles = state.profiles.lock().await.clone();
+    let validated = validate_request(payload.into_inner(), &profiles)?;
+    let report = run_multi_login(&validated).await?;
+    ok_msg(report, "Multi-login run complete")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use actix_web::{App, http::StatusCode, test};
-
-    fn test_state() -> web::Data<Arc<AppState>> {
-        web::Data::new(Arc::new(AppState::new()))
-    }
-
-    #[actix_web::test]
-    async fn tokens_match_rejects_wrong_and_short_tokens() {
-        assert!(tokens_match("abc123", "abc123"));
-        assert!(!tokens_match("abc124", "abc123"));
-        assert!(!tokens_match("abc", "abc123"));
-        assert!(!tokens_match("", "abc123"));
-        assert!(!tokens_match("abc1234", "abc123"));
-    }
-
-    #[actix_web::test]
-    async fn api_tokens_are_unique_per_run() {
-        let first_token = AppState::new().api_token;
-        let second_token = AppState::new().api_token;
-        assert_ne!(
-            first_token, second_token,
-            "each run must mint its own token"
-        );
-        assert_eq!(first_token.len(), 64, "expected a 256-bit token as hex");
-        assert!(first_token.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[actix_web::test]
-    async fn cors_allows_only_the_app_window_origins() {
-        // A page on an ordinary site must not be in the allow-list, or it
-        // could read profile cookies straight out of the API.
-        assert!(!ALLOWED_ORIGINS.contains(&"https://evil.example"));
-        assert!(!ALLOWED_ORIGINS.contains(&"http://127.0.0.1:45001"));
-        assert!(ALLOWED_ORIGINS.contains(&"tauri://localhost"));
-    }
-
-    /// Initializes the exact app `start_server` serves, CORS included.
-    macro_rules! guarded_app {
-        ($state:expr) => {
-            test::init_service(api_app!($state)).await
-        };
-    }
-
-    #[actix_web::test]
-    async fn request_without_a_token_is_rejected() {
-        let state = test_state();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[actix_web::test]
-    async fn request_with_a_wrong_token_is_rejected() {
-        let state = test_state();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .insert_header((header::AUTHORIZATION, "Bearer not-the-token"))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[actix_web::test]
-    async fn request_with_the_right_token_is_allowed() {
-        let state = test_state();
-        let token = state.api_token.clone();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::OK);
-    }
-
-    #[actix_web::test]
-    async fn rebound_host_header_is_rejected_even_with_a_valid_token() {
-        let state = test_state();
-        let token = state.api_token.clone();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "attacker.example"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[actix_web::test]
-    async fn preflight_from_the_app_window_is_answered_without_a_token() {
-        // The browser sends this before every authenticated call and omits the
-        // Authorization header, so the token check must not see it.
-        let state = test_state();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::default()
-            .method(actix_web::http::Method::OPTIONS)
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .insert_header((header::ORIGIN, "tauri://localhost"))
-            .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
-            .insert_header((header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization"))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert!(
-            res.status().is_success(),
-            "preflight was refused with {}",
-            res.status()
-        );
-        assert_eq!(
-            res.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some("tauri://localhost")
-        );
-    }
-
-    #[actix_web::test]
-    async fn preflight_from_another_origin_is_refused() {
-        let state = test_state();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::default()
-            .method(actix_web::http::Method::OPTIONS)
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .insert_header((header::ORIGIN, "https://evil.example"))
-            .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert!(
-            !res.status().is_success(),
-            "a foreign origin's preflight was accepted"
-        );
-        assert!(
-            res.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
-    }
-
-    #[actix_web::test]
-    async fn authenticated_response_to_the_app_window_carries_cors_headers() {
-        let state = test_state();
-        let token = state.api_token.clone();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .insert_header((header::ORIGIN, "tauri://localhost"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(
-            res.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some("tauri://localhost")
-        );
-    }
-
-    #[actix_web::test]
-    async fn foreign_origin_is_blocked_even_with_the_right_token() {
-        // Defence in depth so even a leaked bearer token cannot let a foreign origin read responses.
-        let state = test_state();
-        let token = state.api_token.clone();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .insert_header((header::ORIGIN, "https://evil.example"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert!(
-            !res.status().is_success(),
-            "a foreign origin was served profile data"
-        );
-    }
-
-    #[actix_web::test]
-    async fn session_start_needs_a_token_too() {
-        // This endpoint drives a logged-in browser to a caller-supplied URL,
-        // and it is a plain GET, so an unauthenticated one would be reachable
-        // from a page with nothing more than an image tag.
-        let state = test_state();
-        let app = guarded_app!(state);
-        let req = test::TestRequest::get()
-            .uri("/api/v1/profiles/any-id/start?url=https://evil.example")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[actix_web::test]
-    async fn version_endpoint() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-        let req = test::TestRequest::get().uri("/api/v1/version").to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(res).await;
-        assert_eq!(body["status"]["error_code"].as_str(), Some(""));
-    }
-
-    #[actix_web::test]
-    async fn profile_crud() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-
-        let create = test::TestRequest::post()
-            .uri("/api/v1/profiles")
-            .insert_header(("content-type", "application/json"))
-            .set_payload(
-                r#"{"name":"Test","container_url":"http://localhost:4444","tags":["tag1"]}"#,
-            )
-            .to_request();
-        let create_res = test::call_service(&app, create).await;
-        assert_eq!(create_res.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(create_res).await;
-        let id = body["data"]["id"].as_str().unwrap().to_string();
-
-        let list = test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .to_request();
-        let list_res = test::call_service(&app, list).await;
-        let list_body: Value = test::read_body_json(list_res).await;
-        assert_eq!(list_body["data"].as_array().unwrap().len(), 1);
-
-        let get = test::TestRequest::get()
-            .uri(&format!("/api/v1/profiles/{id}"))
-            .to_request();
-        assert_eq!(test::call_service(&app, get).await.status(), StatusCode::OK);
-
-        let update = test::TestRequest::post()
-            .uri(&format!("/api/v1/profiles/{id}"))
-            .insert_header(("content-type", "application/json"))
-            .set_payload(r#"{"name":"Updated"}"#)
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, update).await.status(),
-            StatusCode::OK
-        );
-
-        let delete = test::TestRequest::delete()
-            .uri(&format!("/api/v1/profiles/{id}"))
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, delete).await.status(),
-            StatusCode::OK
-        );
-    }
-
-    #[actix_web::test]
-    async fn tags_and_folders() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-
-        let tag = test::TestRequest::post()
-            .uri("/api/v1/tags")
-            .insert_header(("content-type", "application/json"))
-            .set_payload(r##"{"name":"Work","color":"#ff0000"}"##)
-            .to_request();
-        assert_eq!(test::call_service(&app, tag).await.status(), StatusCode::OK);
-
-        let folder = test::TestRequest::post()
-            .uri("/api/v1/folders")
-            .insert_header(("content-type", "application/json"))
-            .set_payload(r#"{"name":"Clients"}"#)
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, folder).await.status(),
-            StatusCode::OK
-        );
-
-        let list = test::TestRequest::get().uri("/api/v1/tags").to_request();
-        let list_res = test::call_service(&app, list).await;
-        let body: Value = test::read_body_json(list_res).await;
-        assert!(!body["data"].as_array().unwrap().is_empty());
-    }
-
-    const FAKE_PASSPHRASE: &str = "fake-passphrase-for-tests";
-    const FAKE_COOKIE: &str = "fake-cookie-value-123";
-
-    /// State backed by a real vault in `dir`.
-    async fn vault_state(dir: &std::path::Path) -> web::Data<Arc<AppState>> {
-        let keychain = crate::passphrase::memory::MemorySecretStore::empty();
-        let opened = crate::storage::open_storage(dir, Some(FAKE_PASSPHRASE), &keychain).await;
-        assert!(
-            matches!(opened.state, crate::storage::StorageState::Ready { .. }),
-            "the vault did not open: {:?}",
-            opened.state
-        );
-        web::Data::new(Arc::new(AppState::from_opened(opened)))
-    }
-
-    fn json_post(uri: &str, payload: &str) -> test::TestRequest {
-        test::TestRequest::post()
-            .uri(uri)
-            .insert_header(("content-type", "application/json"))
-            .set_payload(payload.to_owned())
-    }
-
-    #[actix_web::test]
-    async fn changes_made_through_the_api_survive_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = vault_state(dir.path()).await;
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-
-        let created = test::call_service(
-            &app,
-            json_post(
-                "/api/v1/profiles",
-                r#"{"name":"Persisted","container_url":"http://localhost:4444"}"#,
-            )
-            .to_request(),
-        )
-        .await;
-        assert_eq!(created.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(created).await;
-        let id = body["data"]["id"].as_str().unwrap().to_owned();
-
-        let cookies = format!(
-            r#"{{"profile_id":"{id}","cookies":[{{"name":"session","value":"{FAKE_COOKIE}","domain":".example.com","path":"/"}}]}}"#
-        );
-        let imported = test::call_service(
-            &app,
-            json_post("/api/v1/cookie_import", &cookies).to_request(),
-        )
-        .await;
-        assert_eq!(imported.status(), StatusCode::OK);
-
-        let renamed = test::call_service(
-            &app,
-            json_post(&format!("/api/v1/profiles/{id}"), r#"{"name":"Renamed"}"#).to_request(),
-        )
-        .await;
-        assert_eq!(renamed.status(), StatusCode::OK);
-        let cloned = test::call_service(
-            &app,
-            json_post(&format!("/api/v1/profiles/{id}/clone"), "{}").to_request(),
-        )
-        .await;
-        assert_eq!(cloned.status(), StatusCode::OK);
-        let tag = test::call_service(
-            &app,
-            json_post("/api/v1/tags", r#"{"name":"Work"}"#).to_request(),
-        )
-        .await;
-        assert_eq!(tag.status(), StatusCode::OK);
-        let folder = test::call_service(
-            &app,
-            json_post("/api/v1/folders", r#"{"name":"Clients"}"#).to_request(),
-        )
-        .await;
-        assert_eq!(folder.status(), StatusCode::OK);
-        let deleted = test::call_service(
-            &app,
-            test::TestRequest::delete()
-                .uri("/api/v1/profiles/profile-a")
-                .to_request(),
-        )
-        .await;
-        assert_eq!(deleted.status(), StatusCode::OK);
-
-        drop(app);
-        drop(state);
-        let restarted = vault_state(dir.path()).await;
-
-        let profiles = restarted.profiles.lock().await;
-        let names: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
-        assert!(names.contains(&"Renamed"), "{names:?}");
-        assert!(names.contains(&"Renamed (clone)"), "{names:?}");
-        assert!(names.contains(&"Container B (London)"), "{names:?}");
-        assert!(
-            !names.contains(&"Container A (NYC)"),
-            "a deleted profile came back: {names:?}"
-        );
-        let renamed = profiles.iter().find(|p| p.name == "Renamed").unwrap();
-        assert_eq!(renamed.cookies.len(), 1);
-        assert_eq!(renamed.cookies[0].value, FAKE_COOKIE);
-        assert!(restarted.tags.lock().await.iter().any(|t| t.name == "Work"));
-        assert!(
-            restarted
-                .folders
-                .lock()
-                .await
-                .iter()
-                .any(|f| f.name == "Clients")
-        );
-    }
-
-    #[actix_web::test]
-    async fn a_locked_vault_answers_503_instead_of_an_empty_list() {
-        let message = "the profile vault could not be opened: test";
-        let state = web::Data::new(Arc::new(AppState::from_opened(crate::storage::Opened {
-            state: crate::storage::StorageState::Unavailable {
-                message: message.to_owned(),
-            },
-            data: crate::storage::LoadedData::default(),
-        })));
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-
-        let requests = [
-            test::TestRequest::get()
-                .uri("/api/v1/profiles")
-                .to_request(),
-            test::TestRequest::get().uri("/api/v1/tags").to_request(),
-            test::TestRequest::get().uri("/api/v1/folders").to_request(),
-            json_post(
-                "/api/v1/profiles",
-                r#"{"name":"Nope","container_url":"http://localhost:4444"}"#,
-            )
-            .to_request(),
-            json_post("/api/v1/tags", r#"{"name":"Nope"}"#).to_request(),
-        ];
-        for request in requests {
-            let response = test::call_service(&app, request).await;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body: Value = test::read_body_json(response).await;
-            assert_eq!(body["status"]["error_code"], "STORAGE_UNAVAILABLE");
-            assert_eq!(body["status"]["message"], message);
-        }
-        assert!(state.profiles.lock().await.is_empty());
-        assert!(state.tags.lock().await.is_empty());
-    }
-
-    #[actix_web::test]
-    async fn a_profile_the_vault_refuses_is_not_kept_in_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = vault_state(dir.path()).await;
-        let before = state.profiles.lock().await.len();
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-        // The vault caps ids at 256 bytes, so this write fails.
-        let payload = format!(
-            r#"{{"id":"{}","name":"Too long","container_url":"http://localhost:4444"}}"#,
-            "x".repeat(300)
-        );
-
-        let response = test::call_service(
-            &app,
-            json_post("/api/v1/profiles/import", &payload).to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body: Value = test::read_body_json(response).await;
-        assert_eq!(body["status"]["error_code"], "STORAGE_FAILED");
-        assert_eq!(
-            state.profiles.lock().await.len(),
-            before,
-            "memory must not hold a profile the vault does not"
-        );
-    }
-
-    #[actix_web::test]
-    async fn importing_a_profile_is_routed_to_import_not_to_an_update() {
-        let state = test_state();
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-        let payload =
-            r#"{"id":"imported-1","name":"Imported","container_url":"http://localhost:4444"}"#;
-
-        let response = test::call_service(
-            &app,
-            json_post("/api/v1/profiles/import", payload).to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            state
-                .profiles
-                .lock()
-                .await
-                .iter()
-                .any(|p| p.id == "imported-1")
-        );
-    }
-
-    #[actix_web::test]
-    async fn importing_the_same_profile_twice_keeps_two_profiles_with_different_ids() {
-        let state = test_state();
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-        let payload = r#"{"id":"same","name":"Imported","container_url":"http://localhost:4444"}"#;
-
-        for _ in 0..2 {
-            let response = test::call_service(
-                &app,
-                json_post("/api/v1/profiles/import", payload).to_request(),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-
-        let profiles = state.profiles.lock().await;
-        assert_eq!(profiles.len(), 2);
-        assert_ne!(profiles[0].id, profiles[1].id);
-    }
-
-    #[actix_web::test]
-    async fn a_pure_cdp_profile_is_created_without_a_webdriver_url() {
-        let state = test_state();
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            json_post(
-                "/api/v1/profiles",
-                r#"{"name":"Direct","engine":"PureCdp","headless":true}"#,
-            )
-            .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(response).await;
-        assert_eq!(body["data"]["engine"], "PureCdp");
-        assert_eq!(body["data"]["container_url"], "");
-    }
-
-    #[actix_web::test]
-    async fn a_webdriver_profile_without_a_url_is_a_bad_request() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            json_post("/api/v1/profiles", r#"{"name":"Needs a server"}"#).to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[actix_web::test]
-    async fn the_engine_can_be_changed_but_not_to_something_unknown() {
-        let state = test_state();
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-        let created = test::call_service(
-            &app,
-            json_post(
-                "/api/v1/profiles",
-                r#"{"name":"Switch","container_url":"http://localhost:4444"}"#,
-            )
-            .to_request(),
-        )
-        .await;
-        let body: Value = test::read_body_json(created).await;
-        let id = body["data"]["id"].as_str().unwrap().to_owned();
-        let uri = format!("/api/v1/profiles/{id}");
-
-        let switched = test::call_service(
-            &app,
-            json_post(&uri, r#"{"engine":"pure_cdp"}"#).to_request(),
-        )
-        .await;
-        assert_eq!(switched.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(switched).await;
-        assert_eq!(body["data"]["engine"], "PureCdp");
-
-        let unknown =
-            test::call_service(&app, json_post(&uri, r#"{"engine":"Telnet"}"#).to_request()).await;
-        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(state.profiles.lock().await[0].engine, Engine::PureCdp);
-    }
-
-    #[actix_web::test]
-    async fn a_webdriver_profile_cannot_have_its_url_removed() {
-        let state = test_state();
-        let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-        let created = test::call_service(
-            &app,
-            json_post(
-                "/api/v1/profiles",
-                r#"{"name":"Keep","container_url":"http://localhost:4444"}"#,
-            )
-            .to_request(),
-        )
-        .await;
-        let body: Value = test::read_body_json(created).await;
-        let id = body["data"]["id"].as_str().unwrap().to_owned();
-
-        let response = test::call_service(
-            &app,
-            json_post(&format!("/api/v1/profiles/{id}"), r#"{"container_url":""}"#).to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            state.profiles.lock().await[0].container_url,
-            "http://localhost:4444"
-        );
-    }
-
-    #[actix_web::test]
-    async fn starting_an_unknown_profile_is_a_404() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/profiles/nope/start")
-                .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[actix_web::test]
-    async fn stopping_a_profile_with_no_session_is_a_404() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/profiles/nope/stop")
-                .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[actix_web::test]
-    async fn a_launch_failure_reports_the_step_that_failed() {
-        let failure = launch_failed(LaunchError::new(
-            crate::session::Stage::Cookies,
-            "no cookies today",
-        ));
-
-        assert_eq!(failure.inner.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(failure.inner.body.status.error_code, "COOKIE_FAILED");
-        assert_eq!(failure.inner.body.status.message, "no cookies today");
-    }
-
-    #[actix_web::test]
-    async fn the_webdriver_port_comes_from_the_url_or_defaults_to_4444() {
-        assert_eq!(webdriver_port("http://localhost:4445"), 4445);
-        assert_eq!(webdriver_port("http://localhost"), 4444);
-        assert_eq!(webdriver_port(""), 4444);
-    }
-
-    /// A state holding one WebDriver profile, and that profile's id.
-    async fn state_with_a_profile() -> (web::Data<Arc<AppState>>, String) {
-        let state = test_state();
-        let new: NewProfile = serde_json::from_value(json!({
-            "name": "Subject",
-            "container_url": "http://localhost:4444",
-        }))
-        .unwrap();
-        let profile = Profile::from_new("subject".to_owned(), new).unwrap();
-        state.add_profile(profile).await.unwrap();
-        (state, "subject".to_owned())
-    }
-
-    #[actix_web::test]
-    async fn randomizing_sets_a_reproducible_identity_that_the_profile_keeps() {
-        let (state, id) = state_with_a_profile().await;
-        let app = test::init_service(App::new().app_data(state).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            json_post(
-                &format!("/api/v1/profiles/{id}/randomize"),
-                r#"{"os":"Macos","seed":7}"#,
-            )
-            .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(response).await;
-        assert_eq!(body["data"]["seed"], 7);
-        assert_eq!(body["data"]["os"], "Macos");
-        let user_agent = body["data"]["profile"]["fingerprint"]["user_agent"]
-            .as_str()
-            .expect("the profile has a user agent now");
-        assert!(user_agent.contains("Macintosh"), "{user_agent}");
-
-        let fetched = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/profiles/{id}"))
-                .to_request(),
-        )
-        .await;
-        let fetched: Value = test::read_body_json(fetched).await;
-        assert_eq!(
-            fetched["data"]["fingerprint"],
-            body["data"]["profile"]["fingerprint"]
-        );
-    }
-
-    #[actix_web::test]
-    async fn randomizing_with_no_body_picks_the_os_and_seed_itself() {
-        let (state, id) = state_with_a_profile().await;
-        let app = test::init_service(App::new().app_data(state).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/profiles/{id}/randomize"))
-                .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = test::read_body_json(response).await;
-        assert!(body["data"]["seed"].as_u64().unwrap() < 1 << 53);
-        assert!(body["data"]["os"].is_string());
-    }
-
-    #[actix_web::test]
-    async fn a_randomized_fingerprint_can_be_sent_back_whole() {
-        // The window edits a profile by posting its fingerprint back, so the
-        // generated identity has to survive that round trip unchanged.
-        let (state, id) = state_with_a_profile().await;
-        let app = test::init_service(App::new().app_data(state).configure(configure)).await;
-        let randomized = test::call_service(
-            &app,
-            json_post(
-                &format!("/api/v1/profiles/{id}/randomize"),
-                r#"{"os":"Linux","seed":3}"#,
-            )
-            .to_request(),
-        )
-        .await;
-        let randomized: Value = test::read_body_json(randomized).await;
-        let fingerprint = randomized["data"]["profile"]["fingerprint"].clone();
-
-        let saved = test::call_service(
-            &app,
-            json_post(
-                &format!("/api/v1/profiles/{id}"),
-                &json!({ "fingerprint": fingerprint }).to_string(),
-            )
-            .to_request(),
-        )
-        .await;
-
-        assert_eq!(saved.status(), StatusCode::OK);
-        let saved: Value = test::read_body_json(saved).await;
-        assert_eq!(saved["data"]["fingerprint"], fingerprint);
-    }
-
-    #[actix_web::test]
-    async fn a_bad_randomize_request_is_a_400_and_an_unknown_profile_a_404() {
-        let (state, id) = state_with_a_profile().await;
-        let app = test::init_service(App::new().app_data(state).configure(configure)).await;
-        let uri = format!("/api/v1/profiles/{id}/randomize");
-
-        for bad in [r#"{"os":"Plan9"}"#, r#"{"seed":-1}"#, "not json"] {
-            let response = test::call_service(&app, json_post(&uri, bad).to_request()).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
-        }
-        let missing = test::call_service(
-            &app,
-            json_post("/api/v1/profiles/ghost/randomize", "{}").to_request(),
-        )
-        .await;
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[actix_web::test]
-    async fn randomizing_needs_the_api_token_like_everything_else() {
-        let state = test_state();
-        let app = guarded_app!(state);
-        let req = json_post("/api/v1/profiles/any/randomize", "{}")
-            .insert_header((header::HOST, "127.0.0.1:45001"))
-            .to_request();
-
-        let res = test::call_service(&app, req).await;
-
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[actix_web::test]
-    async fn an_empty_profile_name_is_a_bad_request() {
-        let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-
-        let response = test::call_service(
-            &app,
-            json_post(
-                "/api/v1/profiles",
-                r#"{"name":"  ","container_url":"http://localhost:4444"}"#,
-            )
-            .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-}
+#[path = "api_tests.rs"]
+mod tests;

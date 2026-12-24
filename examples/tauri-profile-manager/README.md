@@ -287,18 +287,23 @@ Real endpoints:
 | GET/POST | `/api/v1/folders` | List / create folders |
 | POST/DELETE | `/api/v1/folders/:id` | Update / delete folder |
 | GET | `/api/v1/stop_all` | Stop every active session |
+| POST | `/api/v1/script_runner/start` | Run a script across selected profiles (tracked for cancellation) |
+| POST | `/api/v1/script_runner/stop` | Cancel and abort matching or all running script tasks |
+| GET | `/api/v1/browser_cores` | Discover local system browsers and managed cache cores |
+| POST | `/api/v1/load_browser_core` | Register a local core binary or download a managed core |
+| DELETE | `/api/v1/delete_browser_core` | Remove a managed core directory (rejects system cores and path traversal) |
+| GET/POST | `/api/v1/workspaces` | List / create workspaces persisted in the encrypted vault |
+| POST | `/api/v1/bookmarks/export` | Export saved profile bookmarks from the encrypted vault |
+| POST | `/api/v1/bookmarks/import` | Validate and persist profile bookmarks into the encrypted vault |
+| POST | `/api/v1/user/signin` | Verify local PBKDF2 credentials (and TOTP if enabled) and issue an HMAC-SHA256 session token |
+| POST | `/api/v1/user/refresh_token` | Verify and rotate a local HMAC-SHA256 session token |
+| POST | `/api/v1/2fa/setup` | Generate a CSPRNG Base32 TOTP secret and `otpauth://` URI |
+| POST | `/api/v1/2fa/enable` | Verify an RFC 6238 6-digit TOTP code and enable 2FA in the vault |
+| POST | `/api/v1/multi_login/run` | Run concurrent isolated Pure CDP `BrowserContext` sessions, read `Network.getCookies`, and verify pairwise jar isolation |
 
-A profile's `engine` is `"WebDriver"` or `"PureCdp"` (`"pure_cdp"` is accepted too). `container_url` is required for WebDriver and ignored for Pure CDP. Every endpoint that reads or writes profiles, tags or folders answers `503` with `STORAGE_UNAVAILABLE` while the profile vault could not be opened, and `500` with `STORAGE_FAILED` if a change could not be saved, in which case nothing changed.
+A profile's `engine` is `"WebDriver"` or `"PureCdp"` (`"pure_cdp"` is accepted too). `container_url` is required for WebDriver and ignored for Pure CDP. Every endpoint that reads or writes profiles, tags, folders, workspaces, bookmarks, or local auth state answers `503` with `STORAGE_UNAVAILABLE` while the profile vault could not be opened, and `500` with `STORAGE_FAILED` if a change could not be saved, in which case nothing changed.
 
 `os` takes `Windows`, `Macos`, `Linux`, `Android` or `ios`.
-
-Stub endpoints (return placeholder data):
-
-- `/api/v1/browser_cores`, `/api/v1/load_browser_core`, `/api/v1/delete_browser_core`
-- `/api/v1/workspaces`
-- `/api/v1/user/signin`, `/api/v1/user/refresh_token`
-- `/api/v1/bookmarks/export`, `/api/v1/bookmarks/import`
-- `/api/v1/2fa/setup`, `/api/v1/2fa/enable`
 
 Example:
 
@@ -339,12 +344,29 @@ This is an example, not a finished product. Before relying on it:
 
 - **The vault protects the file, not a running app.** Anything that runs as you
   while the app is open can reach the profiles. See [Profile storage](#profile-storage).
-- **Pure CDP has no persistent browser profile.** Cookies and storage vanish
-  when the session closes, and only the first tab gets the fingerprint.
-- **The `2fa` and `user` endpoints are stubs.** They return fixed placeholder
-  values and authenticate nobody.
-- **The window runs with `"csp": null`.** Setting a real Content-Security-Policy
-  in `tauri.conf.json` limits what injected content could do.
+- **Pure CDP persistence is snapshot-based unless `user_data_dir` is set.**
+  Closing a Pure CDP session (`close_session`, `/stop`, or `/api/v1/stop_all`)
+  reads live cookies (`Network.getAllCookies`) and accessible origin
+  `localStorage` entries back into the encrypted vault and restores them on the
+  next launch; newly opened tabs in the same `BrowserContext` also receive the
+  profile's fingerprint, referrer rules, and `localStorage` restore script via
+  CDP target events. IndexedDB, Cache Storage, and service-worker state still
+  require configuring `user_data_dir` on the profile.
+- **Multi-account login runs against a live Pure CDP browser.**
+  `POST /api/v1/multi_login/run` (wired to the Multi-Account Login Orchestrator
+  UI) opens one isolated `BrowserContext` per account, reads `Network.getCookies`,
+  computes pairwise cookie-jar isolation and SHA-256 partition digests, and
+  disposes each context on completion or error.
+- **All REST routes are wired in the UI.** Active sessions include Stop All,
+  Script Runner includes Stop, profile dialogs expose `user_data_dir` and
+  `referrer_rules`, and Tools / header bars expose Workspaces, Browser Cores,
+  Bookmarks Import/Export, and local Sign-In / Token Refresh / 2FA controls.
+- **User authentication and 2FA are local-only.** `user/signin` initializes and
+  verifies a single local account in the encrypted vault and issues per-run
+  HMAC-SHA256 session tokens, while `2fa/setup` and `2fa/enable` store an
+  RFC 6238 TOTP secret locally; there is no remote identity server.
+- **Inline styles remain allowed in the app CSP.** `tauri.conf.json` enforces
+  `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*`.
 
 ## Adding anti-detect hardening
 

@@ -150,6 +150,10 @@ pub struct Profile {
     /// Optional per-URL referrer header rules applied on start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referrer_rules: Vec<ReferrerRule>,
+    /// Persisted `localStorage` snapshot keyed by origin (`scheme://host[:port]`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_storage:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 impl fmt::Debug for Profile {
@@ -227,6 +231,7 @@ impl Profile {
             fingerprint: new.fingerprint,
             user_data_dir: new.user_data_dir,
             referrer_rules: new.referrer_rules,
+            local_storage: std::collections::BTreeMap::new(),
         };
         profile.validate()?;
         Ok(profile)
@@ -328,7 +333,7 @@ pub struct SessionInfo {
 /// A cookie as stored in a profile.
 ///
 /// The value is a credential, so `Debug` hides it.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserCookie {
     pub name: String,
     pub value: String,
@@ -469,6 +474,12 @@ pub struct Tag {
     pub color: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CloneProfileRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateFolderRequest {
     pub name: String,
@@ -484,6 +495,126 @@ pub struct Folder {
 pub struct RunScriptRequest {
     pub profile_ids: Vec<String>,
     pub script: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct StopScriptRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LoadBrowserCoreRequest {
+    pub id: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeleteBrowserCoreRequest {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: String,
+    pub profile_id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BookmarkExportRequest {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BookmarkImportItem {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BookmarkImportRequest {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    pub bookmarks: Vec<BookmarkImportItem>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct UserSigninRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+
+impl fmt::Debug for UserSigninRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserSigninRequest")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct RefreshTokenRequest {
+    pub token: String,
+}
+
+impl fmt::Debug for RefreshTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshTokenRequest")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TwoFaSetupRequest {
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct TwoFaEnableRequest {
+    pub code: String,
+}
+
+impl fmt::Debug for TwoFaEnableRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoFaEnableRequest")
+            .field("code", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The two sample profiles a new install starts with.
@@ -510,6 +641,7 @@ pub(crate) fn default_profiles() -> Vec<Profile> {
             fingerprint: None,
             user_data_dir: None,
             referrer_rules: vec![],
+            local_storage: std::collections::BTreeMap::new(),
         },
         Profile {
             id: "profile-b".into(),
@@ -532,6 +664,7 @@ pub(crate) fn default_profiles() -> Vec<Profile> {
             fingerprint: None,
             user_data_dir: None,
             referrer_rules: vec![],
+            local_storage: std::collections::BTreeMap::new(),
         },
     ]
 }
