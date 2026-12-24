@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.5] - 2026-12-24
+
+### Added
+
+- **Profile manager example (`examples/tauri-profile-manager`)**:
+  - **Real Multi-Account Login (`src-tauri/src/multi_login.rs`, `src-tauri/src/api.rs`)**: Added `POST /api/v1/multi_login/run` backed by concurrent isolated Pure CDP `BrowserContext` sessions, reading `Network.getCookies`, computing SHA-256 partition digests and pairwise cookie-jar isolation reports, and disposing each context on completion or error.
+  - **Pure CDP persistence and multi-tab fingerprint propagation (`src-tauri/src/session.rs`, `src-tauri/src/store.rs`, `src-tauri/src/lib.rs`)**: Snapshot live cookies (`Network.getAllCookies`) and accessible origin `localStorage` back into the encrypted vault on session close (`close_session`, `/stop`, `/api/v1/stop_all`) and restore them on next launch, while propagating fingerprints, referrer rules, and `localStorage` restore scripts to newly opened tabs in the same `BrowserContext` via CDP target events.
+  - **Script runner cancellation (`src-tauri/src/store.rs`, `src-tauri/src/api.rs`)**: Tracked running script tasks and added `POST /api/v1/script_runner/stop` to cancel and abort matching or all in-flight script runs.
+  - **Browser cores, workspaces, and bookmarks (`src-tauri/src/browser_cores.rs`, `src-tauri/src/storage.rs`, `src-tauri/src/store.rs`, `src-tauri/src/api.rs`)**: Replaced stub endpoints with local system and managed browser core discovery, registration, download, and deletion (`/api/v1/browser_cores`, `/api/v1/load_browser_core`, `/api/v1/delete_browser_core`), vault-backed workspaces (`/api/v1/workspaces`), and validated vault-backed bookmark import/export (`/api/v1/bookmarks/import`, `/api/v1/bookmarks/export`).
+  - **Local PBKDF2, HMAC-SHA256, and TOTP authentication (`src-tauri/src/auth.rs`, `src-tauri/src/storage.rs`, `src-tauri/src/api.rs`)**: Replaced auth and 2FA stubs with salted PBKDF2-HMAC-SHA256 local credentials, per-run HMAC-SHA256 session tokens (`/api/v1/user/signin`, `/api/v1/user/refresh_token`), and RFC 6238 TOTP setup/verification (`/api/v1/2fa/setup`, `/api/v1/2fa/enable`) stored in the encrypted vault.
+
+### Changed
+
+- **Sync with `seleniumbase-rs` `0.18.0` and `seleniumbase-rs-stealth` `0.18.0` (`Cargo.toml`, `Cargo.lock`, `examples/tauri-profile-manager`)**: Bumped crate version to `0.3.5` and updated `seleniumbase-rs` and `seleniumbase-rs-stealth` dependencies and lockfiles to `0.18.0`.
+- **Migrate static verification to `unsloppy` `v0.6.0` (`unsloppy.toml`, `mise.toml`, `.gitlab-ci.yml`, `.gitignore`)**: Replaced standalone `deslop` / `cargo-deslopfy` config (`deslopfy.toml`), mise tasks, and GitLab CI job with `unsloppy` `v0.6.0`.
+- **Profile manager CSP and UI wiring (`examples/tauri-profile-manager/src-tauri/tauri.conf.json`, `src/index.html`, `src/main.js`, `README.md`)**: Replaced `"csp": null` with an explicit Content-Security-Policy (`default-src 'self'; script-src 'self'; ...`) and wired Stop All, Script Runner Stop, `user_data_dir` and `referrer_rules` profile controls, Multi-Login Orchestrator, Workspaces, Browser Cores, Bookmarks Import/Export, and local Sign-In / Token Refresh / 2FA controls into the UI.
+
 ## [0.3.4] - 2026-12-22
 
 ### Changed

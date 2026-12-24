@@ -9,11 +9,15 @@
 //! [`Session`] is the one type the commands and the REST API hold, so they do
 //! not care which engine is behind a session.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::task::AbortHandle;
 
 use seleniumbase_rs::sb_cdp::{
     Browser as CdpBrowser, BrowserContext, ContextOptions, Cookie, Interception, LaunchOptions,
@@ -250,12 +254,41 @@ impl Session {
         }
     }
 
+    /// Captures live cookies and origin `localStorage` from a Pure CDP session
+    /// before closing it. Returns `Ok(None)` for WebDriver sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if querying the browser's cookie jar fails.
+    pub async fn snapshot_state(&self) -> Result<Option<SessionSnapshot>, SessionError> {
+        match self {
+            Self::WebDriver(_) => Ok(None),
+            Self::PureCdp(session) => session.snapshot_state().await.map(Some),
+        }
+    }
+
     /// Ends the session and closes its browser.
     pub async fn quit(&mut self) -> Result<(), SessionError> {
         match self {
             Self::WebDriver(sb) => Ok(sb.quit().await?),
             Self::PureCdp(session) => session.quit().await,
         }
+    }
+}
+
+/// Persisted cookies and origin `localStorage` captured from a Pure CDP session.
+#[derive(Clone, Default, PartialEq)]
+pub struct SessionSnapshot {
+    pub cookies: Vec<BrowserCookie>,
+    pub local_storage: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("cookies_len", &self.cookies.len())
+            .field("local_storage_origins", &self.local_storage.len())
+            .finish()
     }
 }
 
@@ -418,6 +451,16 @@ pub struct PureCdpSession {
     context: BrowserContext,
     page: Page,
     _interception: Option<Interception>,
+    extra_interceptions: Arc<Mutex<Vec<Interception>>>,
+    tab_watcher: Option<AbortHandle>,
+}
+
+impl Drop for PureCdpSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self.tab_watcher.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl PureCdpSession {
@@ -448,6 +491,21 @@ impl PureCdpSession {
     ///
     /// A failure disposes the context again; closing `browser` is the
     /// caller's job.
+    #[cfg(test)]
+    pub(crate) async fn start_for_browser(
+        browser: CdpBrowser,
+        profile: &Profile,
+        config: &BrowserConfig,
+        start_url: Option<&str>,
+    ) -> Result<Self, LaunchError> {
+        Self::start(browser, profile, config, start_url).await
+    }
+
+    /// Everything after the browser is up: the context, the tab and the
+    /// profile's identity. Takes the browser so a test can hand it a mock.
+    ///
+    /// A failure disposes the context again; closing `browser` is the
+    /// caller's job.
     async fn start(
         browser: CdpBrowser,
         profile: &Profile,
@@ -460,12 +518,24 @@ impl PureCdpSession {
             .new_context_with(options)
             .await
             .map_err(|e| LaunchError::from_source(Stage::Launch, e))?;
-        match prepare(&browser, &context, profile, config, start_url).await {
-            Ok((page, interception)) => Ok(Self {
+        let extra_interceptions = Arc::new(Mutex::new(Vec::new()));
+        match prepare(
+            &browser,
+            &context,
+            profile,
+            config,
+            start_url,
+            &extra_interceptions,
+        )
+        .await
+        {
+            Ok((page, interception, tab_watcher)) => Ok(Self {
                 browser,
                 context,
                 page,
                 _interception: interception,
+                extra_interceptions,
+                tab_watcher: Some(tab_watcher),
             }),
             Err(error) => {
                 if let Err(dispose_error) = context.dispose().await {
@@ -529,7 +599,47 @@ impl PureCdpSession {
         Ok(self.page.evaluate(script).await?.to_string())
     }
 
-    async fn quit(&self) -> Result<(), SessionError> {
+    async fn snapshot_state(&self) -> Result<SessionSnapshot, SessionError> {
+        let raw_cookies = self.page.cookies().all().await?;
+        let cookies = raw_cookies.iter().map(from_cdp_cookie).collect();
+        let mut local_storage = BTreeMap::new();
+        if let Ok(url) = self.page.url().await
+            && let Some(origin) = origin_from_url(&url)
+            && let Ok(entries) = self.page.local_storage().entries().await
+            && !entries.is_empty()
+        {
+            local_storage.insert(origin, entries);
+        }
+        if let Ok(infos) = self.browser.list_pages().await {
+            for info in infos {
+                if info.id == self.page.id() {
+                    continue;
+                }
+                let Some(origin) = origin_from_url(&info.url) else {
+                    continue;
+                };
+                if local_storage.contains_key(&origin) {
+                    continue;
+                }
+                if let Ok(tab) = self.browser.page(&info.id).await
+                    && let Ok(entries) = tab.local_storage().entries().await
+                    && !entries.is_empty()
+                {
+                    local_storage.insert(origin, entries);
+                }
+            }
+        }
+        Ok(SessionSnapshot {
+            cookies,
+            local_storage,
+        })
+    }
+
+    async fn quit(&mut self) -> Result<(), SessionError> {
+        if let Some(handle) = self.tab_watcher.take() {
+            handle.abort();
+        }
+        self.extra_interceptions.lock().await.clear();
         let disposed = self.context.dispose().await;
         let closed = self.browser.close().await;
         disposed.and(closed)?;
@@ -597,7 +707,8 @@ async fn prepare(
     profile: &Profile,
     config: &BrowserConfig,
     start_url: Option<&str>,
-) -> Result<(Page, Option<Interception>), LaunchError> {
+    extra_interceptions: &Arc<Mutex<Vec<Interception>>>,
+) -> Result<(Page, Option<Interception>, AbortHandle), LaunchError> {
     let page = context
         .new_page()
         .await
@@ -616,17 +727,151 @@ async fn prepare(
                 })?,
         )
     };
+    if let Some(ls_script) = local_storage_restore_script(&profile.local_storage) {
+        page.execute(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": ls_script }),
+        )
+        .await
+        .map_err(|e| LaunchError::from_source(Stage::Overrides, e))?;
+    }
     if !profile.cookies.is_empty() {
         set_page_cookies(&page, &profile.cookies)
             .await
             .map_err(|error| LaunchError::from_source(Stage::Cookies, error))?;
     }
-    if let Some(url) = start_url.or(config.browser.url.as_deref()) {
-        page.goto(url)
-            .await
-            .map_err(|e| LaunchError::from_source(Stage::Open, e))?;
+    let tab_watcher = install_multi_tab_propagation(
+        browser,
+        context,
+        page.id(),
+        profile,
+        config,
+        extra_interceptions,
+    )
+    .await?;
+    if let Some(url) = start_url.or(config.browser.url.as_deref())
+        && let Err(error) = page.goto(url).await
+    {
+        tab_watcher.abort();
+        return Err(LaunchError::from_source(Stage::Open, error));
     }
-    Ok((page, interception))
+    Ok((page, interception, tab_watcher))
+}
+
+async fn install_multi_tab_propagation(
+    browser: &CdpBrowser,
+    context: &BrowserContext,
+    initial_page_id: &str,
+    profile: &Profile,
+    config: &BrowserConfig,
+    extra_interceptions: &Arc<Mutex<Vec<Interception>>>,
+) -> Result<AbortHandle, LaunchError> {
+    let mut events = browser.events();
+    if let Some(fp) = resolve_fingerprint(profile) {
+        let plan = StealthPlan::new(&fp);
+        let script = plan.init_script();
+        if !script.is_empty() {
+            browser
+                .add_init_script(script)
+                .await
+                .map_err(|e| LaunchError::from_source(Stage::Overrides, e))?;
+        }
+    }
+    if let Some(ls_script) = local_storage_restore_script(&profile.local_storage) {
+        browser
+            .add_init_script(&ls_script)
+            .await
+            .map_err(|e| LaunchError::from_source(Stage::Overrides, e))?;
+    }
+    if let Err(error) = browser
+        .execute("Target.setDiscoverTargets", json!({ "discover": true }))
+        .await
+    {
+        tracing::debug!(
+            error = %error,
+            "Target.setDiscoverTargets unavailable; relying on auto-attach events"
+        );
+    }
+
+    let browser = browser.clone();
+    let context = context.clone();
+    let context_id = context.id().to_owned();
+    let profile = profile.clone();
+    let config = config.clone();
+    let extra_interceptions = Arc::clone(extra_interceptions);
+    let mut seen_targets = HashSet::from([initial_page_id.to_owned()]);
+
+    let handle = tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            if !matches!(
+                event.method.as_str(),
+                "Target.targetCreated" | "Target.attachedToTarget"
+            ) {
+                continue;
+            }
+            let info = &event.params["targetInfo"];
+            if info["type"].as_str() != Some("page") {
+                continue;
+            }
+            if info["browserContextId"].as_str() != Some(context_id.as_str()) {
+                continue;
+            }
+            let Some(target_id) = info["targetId"].as_str() else {
+                continue;
+            };
+            if !seen_targets.insert(target_id.to_owned()) {
+                continue;
+            }
+            let page = match browser.page(target_id).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::debug!(
+                        target_id = %target_id,
+                        error = %error,
+                        "new tab closed or unavailable before identity propagation"
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = apply_identity(&browser, &context, &page, &profile, &config).await {
+                tracing::warn!(
+                    target_id = %target_id,
+                    error = %error,
+                    "failed to propagate identity to new tab"
+                );
+            }
+            if let Some(ls_script) = local_storage_restore_script(&profile.local_storage)
+                && let Err(error) = page
+                    .execute(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": ls_script }),
+                    )
+                    .await
+            {
+                tracing::debug!(
+                    target_id = %target_id,
+                    error = %error,
+                    "failed to install localStorage restore script on new tab"
+                );
+            }
+            if !profile.referrer_rules.is_empty() {
+                match page
+                    .intercept(compile_referrer_rules(&profile.referrer_rules))
+                    .await
+                {
+                    Ok(interception) => extra_interceptions.lock().await.push(interception),
+                    Err(error) => {
+                        tracing::warn!(
+                            target_id = %target_id,
+                            error = %error,
+                            "failed to propagate referrer rules to new tab"
+                        );
+                    }
+                }
+            }
+        }
+    });
+    Ok(handle.abort_handle())
 }
 
 /// Applies the fingerprint first and the profile's own settings after it, so
@@ -750,6 +995,46 @@ fn to_cdp_cookie(cookie: &BrowserCookie) -> Cookie {
         // Leave unset because CDP rejects unrecognized SameSite enum strings.
         _ => converted,
     }
+}
+
+pub(crate) fn from_cdp_cookie(cookie: &Cookie) -> BrowserCookie {
+    let same_site = match cookie.same_site {
+        Some(SameSite::Strict) => "Strict",
+        Some(SameSite::Lax) => "Lax",
+        Some(SameSite::None) => "None",
+        None => "",
+        _ => "",
+    };
+    BrowserCookie {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        domain: cookie.domain.clone(),
+        path: cookie.path.clone(),
+        expires: cookie.expires,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: same_site.to_owned(),
+    }
+}
+
+fn origin_from_url(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+fn local_storage_restore_script(
+    storage: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<String> {
+    if storage.is_empty() {
+        return None;
+    }
+    let serialized = serde_json::to_string(storage).ok()?;
+    Some(format!(
+        "(() => {{ try {{ const map = {serialized}; const origin = window.location && window.location.origin; const entries = origin ? map[origin] : null; if (!entries) return; for (const [k, v] of Object.entries(entries)) {{ if (window.localStorage.getItem(k) === null) window.localStorage.setItem(k, v); }} }} catch (_) {{}} }})();"
+    ))
 }
 
 #[cfg(test)]
@@ -1330,6 +1615,125 @@ mod tests {
         );
         let compiled = compile_referrer_rules(&profile.referrer_rules);
         assert_eq!(compiled.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_state_captures_cookies_and_local_storage_and_restores_on_next_launch() {
+        let (browser, mock) = mocked();
+        mock.reply(
+            "Network.getAllCookies",
+            json!({
+                "cookies": [{
+                    "name": "sid",
+                    "value": FAKE_COOKIE,
+                    "domain": "example.com",
+                    "path": "/",
+                    "httpOnly": true,
+                    "secure": true,
+                    "sameSite": "Lax"
+                }]
+            }),
+        );
+        mock.on("Runtime.evaluate", |params| {
+            let expr = params["expression"].as_str().unwrap_or_default();
+            if expr.contains("window.location.href") {
+                Ok(json!({ "result": { "value": "https://example.com/dashboard" } }))
+            } else if expr.contains("Object.fromEntries") {
+                Ok(json!({ "result": { "value": { "theme": "dark" } } }))
+            } else {
+                Ok(json!({ "result": { "value": null } }))
+            }
+        });
+
+        let session = start(&browser, &pure_cdp_profile(json!({})), None)
+            .await
+            .unwrap();
+        let snapshot = session.snapshot_state().await.unwrap();
+        assert_eq!(snapshot.cookies.len(), 1);
+        assert_eq!(snapshot.cookies[0].name, "sid");
+        assert_eq!(snapshot.cookies[0].value, FAKE_COOKIE);
+        assert_eq!(
+            snapshot
+                .local_storage
+                .get("https://example.com")
+                .and_then(|m| m.get("theme"))
+                .map(String::as_str),
+            Some("dark")
+        );
+
+        let (browser2, mock2) = mocked();
+        let mut restored = pure_cdp_profile(json!({}));
+        restored.cookies = snapshot.cookies;
+        restored.local_storage = snapshot.local_storage;
+
+        start(&browser2, &restored, Some("https://example.com/dashboard"))
+            .await
+            .unwrap();
+
+        let set_cookies = mock2.calls_to("Network.setCookies");
+        assert_eq!(set_cookies.len(), 1);
+        assert_eq!(set_cookies[0].params["cookies"][0]["name"], "sid");
+        assert!(
+            mock2
+                .calls_to("Page.addScriptToEvaluateOnNewDocument")
+                .iter()
+                .any(|c| c.params["source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("https://example.com") && s.contains("theme")))
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_tab_propagation_applies_identity_to_new_tabs_in_same_context_only() {
+        let (browser, mock) = mocked();
+        let fingerprint = Fingerprint::randomized(OsType::Macos, 11);
+        let profile = pure_cdp_profile(json!({
+            "fingerprint": serde_json::to_value(&fingerprint).unwrap(),
+        }));
+
+        let _session = start(&browser, &profile, None).await.unwrap();
+        assert_eq!(mock.calls_to("Network.setUserAgentOverride").len(), 1);
+
+        mock.emit(
+            "Target.targetCreated",
+            json!({
+                "targetInfo": {
+                    "targetId": "T_OTHER",
+                    "type": "page",
+                    "browserContextId": "CTX_OTHER"
+                }
+            }),
+            None,
+        );
+        mock.emit(
+            "Target.targetCreated",
+            json!({
+                "targetInfo": {
+                    "targetId": "T_NEW",
+                    "type": "page",
+                    "browserContextId": "CTX1"
+                }
+            }),
+            None,
+        );
+
+        for _ in 0..100 {
+            if mock.calls_to("Network.setUserAgentOverride").len() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(mock.calls_to("Network.setUserAgentOverride").len(), 2);
+        let attaches = mock.calls_to("Target.attachToTarget");
+        assert!(
+            attaches.iter().any(|c| c.params["targetId"] == "T_NEW"),
+            "expected new tab in CTX1 to be attached"
+        );
+        assert!(
+            attaches.iter().all(|c| c.params["targetId"] != "T_OTHER"),
+            "tabs in other contexts must not receive this profile's overrides"
+        );
     }
 
     /// Needs Google Chrome or Chromium installed, so it only runs on request:

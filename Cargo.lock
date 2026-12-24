@@ -2577,8 +2577,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs"
-version = "0.17.7"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs#bce874b6888536b8d3995b77a54fd95abce434d7"
+version = "0.18.0"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs#90f7f72ca675f23c6f188422419830fed110357c"
 dependencies = [
  "anstream",
  "argon2",
@@ -2616,8 +2616,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs-plugin"
-version = "0.14.1"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-plugins?rev=88fba5f991790a1757c4e0b74b1704e1fcee7c2b#88fba5f991790a1757c4e0b74b1704e1fcee7c2b"
+version = "0.15.0"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-plugins?rev=5fe5328d10f76bf7ba64266ad121af25efd8e0d9#5fe5328d10f76bf7ba64266ad121af25efd8e0d9"
 dependencies = [
  "async-trait",
  "serde",
@@ -2627,8 +2627,8 @@ dependencies = [
 
 [[package]]
 name = "seleniumbase-rs-stealth"
-version = "0.17.7"
-source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#7f2f8e93fe19d533251ab3ffa7e70231d419d527"
+version = "0.18.0"
+source = "git+https://github.com/MustCodeAl/seleniumbase-rs-stealth#830a29827e0e5a0e0a2e7469f497287413eaa895"
 dependencies = [
  "base64 0.23.1",
  "jiff 1.1.1",
@@ -3202,7 +3202,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-sbrs-automation"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -3297,7 +3297,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

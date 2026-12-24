@@ -1,6 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use seleniumbase_rs::init_tracing;
 use tauri::{AppHandle, Manager, Runtime, State, command, generate_context, generate_handler};
@@ -9,11 +9,23 @@ use tracing::{error, info};
 
 mod api;
 mod app_window;
+mod auth;
+mod browser_cores;
 mod models;
+mod multi_login;
 mod passphrase;
 mod session;
 mod storage;
 mod store;
+
+/// Locks `mutex`, recovering if a handler panicked so app window operations keep working.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "centralized single-operation lock helper so a panicking handler cannot poison app window state"
+)]
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 use app_window::{AppWindowError, ProfileWindow};
 use models::{
@@ -308,16 +320,9 @@ async fn close_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), CommandError> {
-    // Take the session out first, so closing a slow browser does not hold up
-    // every other session.
-    let mut session = state
-        .sessions
-        .lock()
-        .await
-        .remove(&session_id)
-        .ok_or_else(|| CommandError::msg("Session not found"))?;
-    state.session_info.lock().await.remove(&session_id);
-    session.quit().await?;
+    if !state.close_session(&session_id).await? {
+        return Err(CommandError::msg("Session not found"));
+    }
     info!(session_id = %session_id, "closed session");
     Ok(())
 }

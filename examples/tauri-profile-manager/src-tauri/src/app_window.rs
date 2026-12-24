@@ -18,8 +18,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use seleniumbase_rs::sb_cdp::Proxy;
 
@@ -197,7 +197,7 @@ fn answer_fetch<R>(
         }
     };
     let answer = {
-        let mut answered = answered.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut answered = crate::lock_unpoisoned(answered);
         fetch_answer(method, &params, login, &mut answered)
     };
     let Some((command, params)) = answer else {
@@ -543,7 +543,7 @@ impl OpenWindows {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenWindowEntry>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock_unpoisoned(&self.0)
     }
 }
 

@@ -33,7 +33,8 @@ use tracing::{info, warn};
 use seleniumbase_rs::storage::ProfileVault;
 use seleniumbase_rs::{ErrorKind, SeleniumBaseError};
 
-use crate::models::{Folder, Profile, StorageStatus, Tag};
+use crate::auth::StoredAuth;
+use crate::models::{Bookmark, Folder, Profile, StorageStatus, Tag, Workspace};
 use crate::passphrase::{
     KeyringSecretStore, PassphraseError, PassphraseSource, SecretStore, hex, passphrase_from_env,
     resolve_passphrase,
@@ -45,6 +46,10 @@ pub const VAULT_FILE: &str = "profiles.vault";
 const PROFILES: &str = "profiles";
 const TAGS: &str = "tags";
 const FOLDERS: &str = "folders";
+const WORKSPACES: &str = "workspaces";
+const BOOKMARKS: &str = "bookmarks";
+const AUTH: &str = "auth";
+const AUTH_DOC: &str = "local-auth";
 
 /// Bookkeeping for an import that has been verified but not yet cleaned up.
 const META: &str = "meta";
@@ -271,11 +276,15 @@ pub struct LoadedData {
     pub profiles: Vec<Profile>,
     pub tags: Vec<Tag>,
     pub folders: Vec<Folder>,
+    pub workspaces: Vec<Workspace>,
+    pub bookmarks: Vec<Bookmark>,
+    pub auth: Option<StoredAuth>,
 }
 
-/// An open, unlocked vault of profiles, tags and folders.
+/// An open, unlocked vault of profiles, tags, folders, workspaces, bookmarks, and auth state.
 pub struct ProfileStorage {
     vault: ProfileVault,
+    data_dir: PathBuf,
 }
 
 impl fmt::Debug for ProfileStorage {
@@ -285,6 +294,11 @@ impl fmt::Debug for ProfileStorage {
 }
 
 impl ProfileStorage {
+    /// Directory containing the profile vault and managed caches.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// Saves a profile, replacing the stored one with the same id.
     pub async fn put_profile(&self, profile: &Profile) -> Result<(), StorageError> {
         put_typed(&self.vault, PROFILES, &profile.id, profile).await
@@ -315,13 +329,37 @@ impl ProfileStorage {
         self.vault.delete_doc(FOLDERS, id).await.map(drop)
     }
 
+    /// Saves a workspace.
+    pub async fn put_workspace(&self, workspace: &Workspace) -> Result<(), StorageError> {
+        put_typed(&self.vault, WORKSPACES, &workspace.id, workspace).await
+    }
+
+    /// Saves a bookmark.
+    pub async fn put_bookmark(&self, bookmark: &Bookmark) -> Result<(), StorageError> {
+        put_typed(&self.vault, BOOKMARKS, &bookmark.id, bookmark).await
+    }
+
+    /// Saves persistent local authentication state (user credentials and TOTP secret).
+    pub async fn put_auth(&self, auth: &StoredAuth) -> Result<(), StorageError> {
+        put_typed(&self.vault, AUTH, AUTH_DOC, auth).await
+    }
+
     /// Reads everything. A document that cannot be read is an error, never a
     /// silently shorter list.
     async fn load(&self) -> Result<LoadedData, StorageError> {
+        let auth = match self.vault.doc(AUTH, AUTH_DOC).await? {
+            Some(doc) => Some(serde_json::from_value::<StoredAuth>(doc).map_err(|_| {
+                StorageError::Vault(format!("{AUTH}/{AUTH_DOC} is not the expected document"))
+            })?),
+            None => None,
+        };
         Ok(LoadedData {
             profiles: load_typed(&self.vault, PROFILES).await?,
             tags: load_typed(&self.vault, TAGS).await?,
             folders: load_typed(&self.vault, FOLDERS).await?,
+            workspaces: load_typed(&self.vault, WORKSPACES).await?,
+            bookmarks: load_typed(&self.vault, BOOKMARKS).await?,
+            auth,
         })
     }
 }
@@ -452,7 +490,10 @@ async fn try_open(
         Box::pin(tokio::fs::remove_file(path.to_owned()))
     })
     .await?;
-    let storage = ProfileStorage { vault };
+    let storage = ProfileStorage {
+        vault,
+        data_dir: dir.to_path_buf(),
+    };
     let mut data = storage.load().await?;
 
     // A brand-new install starts with two sample profiles, as the JSON store
@@ -464,6 +505,14 @@ async fn try_open(
         data.profiles = storage.load().await?.profiles;
     }
     ensure_default_folder(&mut data.folders);
+    if !data.workspaces.iter().any(|ws| ws.id == "default") {
+        let default_ws = Workspace {
+            id: "default".into(),
+            name: "Default Workspace".into(),
+        };
+        storage.put_workspace(&default_ws).await?;
+        data.workspaces.insert(0, default_ws);
+    }
 
     let warning = report.and_then(|report| report.warning());
     if let Some(warning) = &warning {
@@ -498,6 +547,19 @@ pub fn ensure_default_folder(folders: &mut Vec<Folder>) {
             Folder {
                 id: "default".into(),
                 name: "Default".into(),
+            },
+        );
+    }
+}
+
+/// The "Default Workspace" always exists, whether or not it was ever stored.
+pub fn ensure_default_workspace(workspaces: &mut Vec<Workspace>) {
+    if !workspaces.iter().any(|ws| ws.id == "default") {
+        workspaces.insert(
+            0,
+            Workspace {
+                id: "default".into(),
+                name: "Default Workspace".into(),
             },
         );
     }
@@ -1542,5 +1604,55 @@ mod tests {
             let loaded = storage.load().await.unwrap();
             assert!(loaded.profiles.iter().any(|p| p.name == "Across"));
         });
+    }
+
+    #[tokio::test]
+    async fn workspaces_bookmarks_and_auth_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
+        let StorageState::Ready { storage, .. } = opened.state else {
+            panic!("expected ready store");
+        };
+        assert!(
+            opened
+                .data
+                .workspaces
+                .iter()
+                .any(|w| w.id == "default" && w.name == "Default Workspace")
+        );
+
+        let workspace = Workspace {
+            id: "ws-team".into(),
+            name: "Team Alpha".into(),
+        };
+        storage.put_workspace(&workspace).await.unwrap();
+
+        let bookmark = Bookmark {
+            id: "bm-1".into(),
+            profile_id: "profile-a".into(),
+            title: "Docs".into(),
+            url: "https://example.com/docs".into(),
+            folder: Some("Work".into()),
+        };
+        storage.put_bookmark(&bookmark).await.unwrap();
+
+        let auth = StoredAuth {
+            user: Some(crate::auth::StoredUser {
+                username: "alice".into(),
+                salt_hex: "0011".into(),
+                password_hash_hex: "2233".into(),
+            }),
+            totp: Some(crate::auth::StoredTotp {
+                secret_base32: "JBSWY3DPEHPK3PXP".into(),
+                enabled: true,
+            }),
+        };
+        storage.put_auth(&auth).await.unwrap();
+        drop(storage);
+
+        let reopened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
+        assert!(reopened.data.workspaces.contains(&workspace));
+        assert_eq!(reopened.data.bookmarks, vec![bookmark]);
+        assert_eq!(reopened.data.auth, Some(auth));
     }
 }
