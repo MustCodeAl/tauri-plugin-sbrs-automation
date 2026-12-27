@@ -4,9 +4,9 @@
 
 [tools]
 # Plain tool versions (no `[env]`, no `components` table) so mise needs no trust prompt.
-rust = "1.100"
-cargo-deny = "0.20"
-cargo-nextest = "0.9"
+rust = "1.101"
+cargo-deny = "latest"
+cargo-nextest = "latest"
 bun = "latest"
 node = "lts"
 
@@ -68,7 +68,7 @@ run = "cargo audit"
 
 [tasks.unsloppy]
 description = "Run unsloppy static checks across the repository (Rust + guest-js TS)"
-run = "unsloppy check"
+run = "unsloppy check --verbose"
 
 [tasks.unsloppy-verbose]
 description = "Run unsloppy static checks with every finding expanded"
@@ -76,7 +76,7 @@ run = "unsloppy check --verbose"
 
 [tasks.unsloppy-changed]
 description = "Run strict unsloppy static checks on uncommitted git changes"
-run = "unsloppy check --changed --strict"
+run = "unsloppy check --changed --strict --verbose"
 
 [tasks.unsloppy-gate]
 description = "Run full unsloppy gate verification and emit .unsloppy/receipt.json"
