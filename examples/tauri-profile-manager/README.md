@@ -118,7 +118,7 @@ VNC password is `secret` by default.
 
 ## Start the Tauri app
 
-Needs Rust 1.100 or newer, the version `seleniumbase-rs` requires (Tauri 3
+Needs Rust 1.101 or newer, the version `seleniumbase-rs` requires (Tauri 3
 needs 1.95), and Node LTS (`brew install node`, `winget install
 OpenJS.NodeJS.LTS`). The app runs on CEF (`tauri-runtime-cef`) on every
 desktop, not on the system webview: the first build needs CMake and Ninja and

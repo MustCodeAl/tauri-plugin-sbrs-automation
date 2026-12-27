@@ -56,6 +56,11 @@ button:hover:not(:disabled) {
   color: var(--text);
 }
 
+button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .address {
   flex: 1;
   margin: 0 0 0 4px;
@@ -74,6 +79,9 @@ input {
   outline: none;
 }
 
-input:focus {
+input:focus,
+input:focus-visible {
   border-color: var(--focus);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
