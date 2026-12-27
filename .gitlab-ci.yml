@@ -68,7 +68,7 @@ variables:
   - mise install
 
 .rust:
-  image: rust:${RUST_VERSION}-bookworm
+  image: rust:bookworm
   variables:
     MISE_ENABLE_TOOLS: rust,cargo-nextest
   before_script:
@@ -222,7 +222,7 @@ supply-chain:
 # Fast static Rust & TypeScript verification via `unsloppy` (built once per UNSLOPPY_VERSION and cached).
 unsloppy:
   stage: test
-  image: rust:${RUST_VERSION}-bookworm
+  image: rust:bookworm
   rules:
     - !reference [.rules_automatic]
   cache:
