@@ -257,3 +257,32 @@ unsloppy:
     - export PATH="$CI_PROJECT_DIR/.unsloppy-bin/bin:$PATH"
     - unsloppy --version
     - unsloppy check --severity error
+
+# Real-Chromium end-to-end test for the Pure CDP session in examples/tauri-profile-manager.
+# Uses plain cargo (without mbx) so tauri 3 build.rs emits the full core:* ACL permission tree.
+chrome:
+  image: rust:trixie
+  extends:
+    - .rust
+  rules:
+    - !reference [.rules_automatic]
+  timeout: 1h
+  cache:
+    key: "cargo-chrome-rust-${RUST_VERSION}"
+    paths:
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+    when: always
+  variables:
+    SB_HEADLESS: "true"
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends chromium ca-certificates pkg-config libgtk-4-dev libglib2.0-dev libcairo2-dev libpango1.0-dev libatk1.0-dev libgdk-pixbuf-2.0-dev libdbus-1-dev libx11-dev libxkbcommon-dev
+    - !reference [.rust, before_script]
+    - !reference [.mold_install]
+    - mkdir -p /etc/chromium.d
+    - echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage"' > /etc/chromium.d/zz-no-sandbox
+    - chromium --version
+  script:
+    - mise exec -- cargo test --manifest-path examples/tauri-profile-manager/src-tauri/Cargo.toml --lib real_chrome_end_to_end -- --ignored --nocapture --test-threads=1
