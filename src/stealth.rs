@@ -651,7 +651,12 @@ mod tests {
             "no sessionId: the channel reaches the webview's page"
         );
         cef.observer.method_result(1000, true, b"{}");
-        assert_eq!(call.await.unwrap().unwrap(), json!({}));
+        assert_eq!(
+            call.await
+                .expect("invoke call")
+                .expect("spawned task should return Ok"),
+            json!({})
+        );
     }
 
     #[tokio::test]
@@ -665,7 +670,9 @@ mod tests {
         cef.observer.method_result(1000, true, b"");
 
         assert_eq!(
-            call.await.unwrap().unwrap(),
+            call.await
+                .expect("invoke call")
+                .expect("spawned task should return Ok"),
             json!({}),
             "an empty result is {{}}"
         );
@@ -691,7 +698,11 @@ mod tests {
             br#"{"code":-32000,"message":"Invalid timezone ID"}"#,
         );
 
-        let error = call.await.unwrap().unwrap_err().to_string();
+        let error = call
+            .await
+            .expect("invoke call")
+            .expect_err("spawned task should return error")
+            .to_string();
         assert!(error.contains("Emulation.setTimezoneOverride"), "{error}");
         assert!(error.contains("Invalid timezone ID"), "{error}");
     }
@@ -805,7 +816,11 @@ mod tests {
             br#"{"message":"'Network.enable' wasn't found"}"#,
         );
 
-        let error = applying.await.unwrap().unwrap_err().to_string();
+        let error = applying
+            .await
+            .expect("await applying task")
+            .expect_err("spawned task should return error")
+            .to_string();
         assert!(error.contains("Network.enable"), "{error}");
         assert_eq!(first[0]["method"], "Network.enable");
         assert_eq!(
@@ -825,7 +840,9 @@ mod tests {
             loop {
                 let pending: Vec<Value> = lock_unpoisoned(&sent)[answered..].to_vec();
                 for message in pending {
-                    let id = i32::try_from(message["id"].as_i64().unwrap()).unwrap();
+                    let id =
+                        i32::try_from(message["id"].as_i64().expect("JSON value should be i64"))
+                            .expect("convert value");
                     if message["method"] == "Page.navigate" {
                         observer.event("Page.loadEventFired", br#"{"timestamp":1}"#);
                         observer.method_result(id, true, br#"{"frameId":"F","loaderId":"L"}"#);
@@ -838,11 +855,11 @@ mod tests {
             }
         });
 
-        let page = cef.channel.page().await.unwrap();
+        let page = cef.channel.page().await.expect("page should succeed");
         tokio::time::timeout(Duration::from_secs(5), page.goto("https://example.com/"))
             .await
             .expect("the load event ends the wait")
-            .unwrap();
+            .expect("operation should complete before timeout");
         agent.abort();
 
         assert!(
@@ -864,7 +881,7 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(2), call)
             .await
             .expect("closing does not wait for the timeout")
-            .unwrap();
+            .expect("operation should complete before timeout");
         assert!(matches!(
             outcome,
             Err(e) if matches!(e.kind(), ErrorKind::BrowserDisconnected { .. })
@@ -881,7 +898,7 @@ mod tests {
             .browser()
             .execute("Page.enable", json!({}))
             .await
-            .unwrap_err()
+            .expect_err("execute should fail")
             .to_string();
 
         assert!(error.contains("the browser is gone"), "{error}");
@@ -911,12 +928,18 @@ mod tests {
 
         assert_eq!(call.method, "Emulation.setLocaleOverride");
         assert_eq!(
-            serde_json::from_str::<Value>(&call.params_json).unwrap(),
+            serde_json::from_str::<Value>(&call.params_json).expect("parse JSON string"),
             json!({ "locale": "de-DE" })
         );
         assert_eq!(call.session_id, None);
         call.reply.complete(true, "{}");
-        assert_eq!(pending.await.unwrap().unwrap(), json!({}));
+        assert_eq!(
+            pending
+                .await
+                .expect("await pending task")
+                .expect("spawned task should return Ok"),
+            json!({})
+        );
     }
 
     #[tokio::test]
@@ -933,7 +956,7 @@ mod tests {
             .browser()
             .execute("Foo.bar", json!({}))
             .await
-            .unwrap_err()
+            .expect_err("execute should fail")
             .to_string();
 
         assert!(error.contains("'Foo.bar' wasn't found"), "{error}");
@@ -957,10 +980,10 @@ mod tests {
             Some("FRAME"),
         );
 
-        let first = events.next().await.unwrap();
+        let first = events.next().await.expect("iterator should yield item");
         assert_eq!(first.method, "Page.loadEventFired");
         assert_eq!(first.params["timestamp"], 2);
-        let second = events.next().await.unwrap();
+        let second = events.next().await.expect("iterator should yield item");
         assert_eq!(second.session_id.as_deref(), Some("FRAME"));
     }
 
@@ -1012,7 +1035,7 @@ mod tests {
                 Some("strict-origin-when-cross-origin"),
             )
             .await
-            .unwrap();
+            .expect("apply referrer rules should succeed");
         let seen = lock_unpoisoned(&calls).clone();
         assert!(
             seen.iter().any(|m| m == "Fetch.enable"),
@@ -1029,8 +1052,9 @@ mod tests {
             params: json!({ "flag": true }),
             session_id: None,
         };
-        let encoded_page = cef::encode_message(42, &page_request).unwrap();
-        let parsed_page: Value = serde_json::from_slice(&encoded_page).unwrap();
+        let encoded_page =
+            cef::encode_message(42, &page_request).expect("cef::encode_message should succeed");
+        let parsed_page: Value = serde_json::from_slice(&encoded_page).expect("parse JSON bytes");
         assert_eq!(
             parsed_page,
             json!({ "id": 42, "method": "Page.enable", "params": { "flag": true } })
@@ -1043,8 +1067,10 @@ mod tests {
             params: json!({ "expression": "1 + 1" }),
             session_id: Some("S1".to_owned()),
         };
-        let encoded_target = cef::encode_message(43, &target_request).unwrap();
-        let parsed_target: Value = serde_json::from_slice(&encoded_target).unwrap();
+        let encoded_target =
+            cef::encode_message(43, &target_request).expect("cef::encode_message should succeed");
+        let parsed_target: Value =
+            serde_json::from_slice(&encoded_target).expect("parse JSON bytes");
         assert_eq!(
             parsed_target,
             json!({

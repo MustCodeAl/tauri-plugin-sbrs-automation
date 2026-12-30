@@ -472,24 +472,32 @@ mod tests {
     fn select_window_handle_prefers_active_then_main_then_first_sorted_and_errors_when_empty() {
         let empty: Vec<String> = Vec::new();
         assert_eq!(
-            select_window_handle(&empty, None).unwrap_err().error,
+            select_window_handle(&empty, None)
+                .expect_err("select window handle should fail")
+                .error,
             "no such window"
         );
 
         let with_main = vec!["alpha".to_owned(), "main".to_owned(), "zeta".to_owned()];
-        assert_eq!(select_window_handle(&with_main, None).unwrap(), "main");
         assert_eq!(
-            select_window_handle(&with_main, Some("zeta")).unwrap(),
+            select_window_handle(&with_main, None).expect("select window handle"),
+            "main"
+        );
+        assert_eq!(
+            select_window_handle(&with_main, Some("zeta")).expect("select window handle"),
             "zeta"
         );
         assert_eq!(
             select_window_handle(&with_main, Some("closed"))
-                .unwrap_err()
+                .expect_err("select window handle should fail")
                 .error,
             "no such window"
         );
 
         let without_main = vec!["alpha".to_owned(), "zeta".to_owned()];
-        assert_eq!(select_window_handle(&without_main, None).unwrap(), "alpha");
+        assert_eq!(
+            select_window_handle(&without_main, None).expect("select window handle"),
+            "alpha"
+        );
     }
 }

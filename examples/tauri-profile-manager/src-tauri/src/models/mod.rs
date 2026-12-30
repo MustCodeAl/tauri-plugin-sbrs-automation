@@ -695,7 +695,7 @@ mod tests {
                 "path": "/",
             }],
         }))
-        .unwrap()
+        .expect("deserialize JSON value")
     }
 
     #[test]
@@ -720,12 +720,13 @@ mod tests {
     #[test]
     fn the_engine_accepts_both_spellings_and_round_trips() {
         for spelling in ["PureCdp", "pure_cdp"] {
-            let engine: Engine = serde_json::from_value(serde_json::json!(spelling)).unwrap();
+            let engine: Engine = serde_json::from_value(serde_json::json!(spelling))
+                .expect("deserialize JSON value");
             assert_eq!(engine, Engine::PureCdp, "{spelling}");
         }
-        let json = serde_json::to_value(Engine::PureCdp).unwrap();
+        let json = serde_json::to_value(Engine::PureCdp).expect("serialize to JSON value");
         assert_eq!(
-            serde_json::from_value::<Engine>(json).unwrap(),
+            serde_json::from_value::<Engine>(json).expect("deserialize JSON value"),
             Engine::PureCdp
         );
         assert!(serde_json::from_value::<Engine>(serde_json::json!("Telnet")).is_err());
@@ -737,9 +738,9 @@ mod tests {
             "name": "Direct",
             "engine": "PureCdp",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
-        let profile = Profile::from_new("p".to_owned(), new).unwrap();
+        let profile = Profile::from_new("p".to_owned(), new).expect("construct profile from input");
 
         assert_eq!(profile.engine, Engine::PureCdp);
         assert!(profile.container_url.is_empty());
@@ -750,9 +751,10 @@ mod tests {
         let new: NewProfile = serde_json::from_value(serde_json::json!({
             "name": "Needs a server",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
-        let error = Profile::from_new("p".to_owned(), new).unwrap_err();
+        let error =
+            Profile::from_new("p".to_owned(), new).expect_err("Profile::from_new should fail");
 
         assert_eq!(error, ProfileValidationError::MissingWebDriverUrl);
         assert!(error.to_string().contains("WebDriver URL"), "{error}");
@@ -764,7 +766,7 @@ mod tests {
             "name": "   ",
             "container_url": "http://localhost:4444",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
         assert!(Profile::from_new("p".to_owned(), new).is_err());
     }
@@ -775,9 +777,9 @@ mod tests {
             "name": "Shop",
             "container_url": "http://localhost:4444",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
-        let profile = Profile::from_new("p".to_owned(), new).unwrap();
+        let profile = Profile::from_new("p".to_owned(), new).expect("construct profile from input");
 
         assert_eq!(profile.folder_id, "default");
         assert!(profile.cookies.is_empty());
@@ -790,7 +792,7 @@ mod tests {
             "engine": "PureCdp",
             "user_data_dir": "../escape",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
         assert!(Profile::from_new("p".to_owned(), bad_dir).is_err());
 
         let bad_rule: NewProfile = serde_json::from_value(serde_json::json!({
@@ -798,7 +800,7 @@ mod tests {
             "engine": "PureCdp",
             "referrer_rules": [{ "url_match": "https://a.test/*", "replace_with": "bad\r\nheader" }],
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
         assert!(Profile::from_new("p".to_owned(), bad_rule).is_err());
 
         let ok_prof: NewProfile = serde_json::from_value(serde_json::json!({
@@ -807,8 +809,9 @@ mod tests {
             "user_data_dir": "/tmp/sbrs-profile-persisted",
             "referrer_rules": [{ "url_match": "https://shop.example/*", "replace_with": "https://shop.example/" }],
         }))
-        .unwrap();
-        let created = Profile::from_new("p".to_owned(), ok_prof).unwrap();
+        .expect("deserialize JSON value");
+        let created =
+            Profile::from_new("p".to_owned(), ok_prof).expect("construct profile from input");
         assert_eq!(created.referrer_rules.len(), 1);
     }
 

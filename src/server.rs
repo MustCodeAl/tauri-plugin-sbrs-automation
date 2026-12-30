@@ -110,14 +110,16 @@ mod tests {
     }
 
     fn get(addr: SocketAddr, path: &str, extra: &str) -> String {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = TcpStream::connect(addr).expect("connect test TCP stream");
         write!(
             stream,
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n"
         )
-        .unwrap();
+        .expect("write formatted output");
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
+        stream
+            .read_to_string(&mut answer)
+            .expect("read file to string");
         answer
     }
 
@@ -125,19 +127,19 @@ mod tests {
     fn a_port_in_use_leaves_the_app_without_an_endpoint_but_running() {
         // The plugin is on in every debug build, so a second instance of the
         // app, or a Selenium container on the same port, must not stop it.
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = taken.local_addr().unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test TCP listener");
+        let addr = taken.local_addr().expect("read local socket address");
         assert_eq!(start(addr, Driver::new(Null, "abc"), "abc"), None);
     }
 
     #[test]
     fn a_free_port_serves_and_says_where() {
         let local = start(
-            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().expect("parse value"),
             Driver::new(Null, "abc"),
             "abc",
         )
-        .unwrap();
+        .expect("start session or service");
         let ok = get(local, "/abc/status", "");
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     }
@@ -145,13 +147,17 @@ mod tests {
     #[test]
     fn the_endpoint_url_ends_with_a_slash() {
         // Trailing slash is required because WebDriver clients join command paths as relative URLs.
-        let url = endpoint_url("127.0.0.1:4445".parse().unwrap(), "abc");
+        let url = endpoint_url("127.0.0.1:4445".parse().expect("parse value"), "abc");
         assert_eq!(url, "http://127.0.0.1:4445/abc/");
     }
 
     #[test]
     fn the_server_answers_on_loopback_and_refuses_web_pages() {
-        let addr = spawn("127.0.0.1:0".parse().unwrap(), Driver::new(Null, "abc")).unwrap();
+        let addr = spawn(
+            "127.0.0.1:0".parse().expect("parse value"),
+            Driver::new(Null, "abc"),
+        )
+        .expect("spawn task or process");
         let ok = get(addr, "/abc/status", "");
         assert!(
             ok.starts_with("HTTP/1.1 200") && ok.contains("\"ready\":true"),

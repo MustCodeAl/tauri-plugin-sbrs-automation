@@ -102,12 +102,15 @@ impl Fake {
 impl Bridge for Fake {
     fn call(&self, op: &str, args: Value, timeout: Duration) -> Result<Value, WebDriverError> {
         let state = op == "info" && args["what"] == "ready";
-        self.calls.lock().unwrap().push((op.to_owned(), args));
-        self.waits.lock().unwrap().push(timeout);
+        self.calls
+            .lock()
+            .expect("acquire mutex lock")
+            .push((op.to_owned(), args));
+        self.waits.lock().expect("acquire mutex lock").push(timeout);
         if state {
             self.states
                 .lock()
-                .unwrap()
+                .expect("acquire mutex lock")
                 .pop_front()
                 .unwrap_or_else(|| Ok(json!("complete")))
         } else if op == "reset" {
@@ -115,7 +118,7 @@ impl Bridge for Fake {
         } else {
             self.answers
                 .lock()
-                .unwrap()
+                .expect("acquire mutex lock")
                 .pop_front()
                 .unwrap_or(Ok(Value::Null))
         }
@@ -124,7 +127,7 @@ impl Bridge for Fake {
     fn window_handles(&self) -> Vec<String> {
         self.handles
             .lock()
-            .unwrap()
+            .expect("acquire mutex lock")
             .clone()
             .unwrap_or_else(|| vec!["main".to_owned()])
     }
@@ -132,7 +135,11 @@ impl Bridge for Fake {
     fn current_window(&self) -> Result<String, WebDriverError> {
         let mut handles = self.window_handles();
         handles.sort();
-        let active = self.active_window.lock().unwrap().clone();
+        let active = self
+            .active_window
+            .lock()
+            .expect("acquire mutex lock")
+            .clone();
         if let Some(label) = active {
             return if handles.iter().any(|open| open.as_str() == label.as_str()) {
                 Ok(label)
@@ -159,7 +166,7 @@ impl Bridge for Fake {
             .iter()
             .any(|open| open.as_str() == handle)
         {
-            *self.active_window.lock().unwrap() = Some(handle.to_owned());
+            *self.active_window.lock().expect("acquire mutex lock") = Some(handle.to_owned());
             Ok(())
         } else {
             Err(WebDriverError::new(
@@ -170,20 +177,26 @@ impl Bridge for Fake {
     }
 
     fn reset_window(&self) {
-        *self.active_window.lock().unwrap() = None;
+        *self.active_window.lock().expect("acquire mutex lock") = None;
     }
 
     fn sleep(&self, duration: Duration) {
-        self.sleeps.lock().unwrap().push(duration);
+        self.sleeps
+            .lock()
+            .expect("acquire mutex lock")
+            .push(duration);
     }
 
     fn screenshot(&self, area: Option<ViewportRect>) -> Result<String, WebDriverError> {
-        self.shots.lock().unwrap().push(area);
+        self.shots.lock().expect("acquire mutex lock").push(area);
         Ok(PNG.to_owned())
     }
 
     fn window(&self, command: WindowCommand) -> Result<WindowRect, WebDriverError> {
-        self.windows.lock().unwrap().push(command);
+        self.windows
+            .lock()
+            .expect("acquire mutex lock")
+            .push(command);
         // Return fractional pixels so tests verify rounding under non-integer display scaling (e.g. 1.5x).
         Ok(WindowRect {
             x: 10.4,
@@ -197,11 +210,21 @@ impl Bridge for Fake {
 /// Starts a session and forgets the calls that took.
 fn session(driver: &Driver<Fake>) -> String {
     let response = driver.handle("POST", "/t0k/session", None, b"{}");
-    driver.bridge.calls.lock().unwrap().clear();
-    driver.bridge.sleeps.lock().unwrap().clear();
+    driver
+        .bridge
+        .calls
+        .lock()
+        .expect("acquire mutex lock")
+        .clear();
+    driver
+        .bridge
+        .sleeps
+        .lock()
+        .expect("acquire mutex lock")
+        .clear();
     response.body["value"]["sessionId"]
         .as_str()
-        .unwrap()
+        .expect("JSON value should be a string")
         .to_owned()
 }
 
@@ -297,7 +320,7 @@ fn finding_an_element_asks_the_page_and_passes_errors_on() {
         (missing.status, missing.body["value"]["error"].as_str()),
         (404, Some("no such element"))
     );
-    let calls = driver.bridge.calls.lock().unwrap();
+    let calls = driver.bridge.calls.lock().expect("acquire mutex lock");
     assert_eq!(
         calls[0],
         (
@@ -314,7 +337,7 @@ fn typing_accepts_text_or_the_old_value_array() {
     let url = format!("/t0k/session/{id}/element/e1/value");
     driver.handle("POST", &url, None, br#"{"text":"hi"}"#);
     driver.handle("POST", &url, None, br#"{"value":["h","o"]}"#);
-    let calls = driver.bridge.calls.lock().unwrap();
+    let calls = driver.bridge.calls.lock().expect("acquire mutex lock");
     assert_eq!(calls[0].1, json!({ "id": "e1", "text": "hi" }));
     assert_eq!(calls[1].1, json!({ "id": "e1", "text": "ho" }));
 }
@@ -337,7 +360,7 @@ fn a_new_session_waits_for_the_window_and_its_page() {
     let response = driver.handle("POST", "/t0k/session", None, b"{}");
     assert_eq!(response.status, 200);
     assert!(response.body["value"]["sessionId"].is_string());
-    let calls = driver.bridge.calls.lock().unwrap();
+    let calls = driver.bridge.calls.lock().expect("acquire mutex lock");
     assert_eq!(calls.len(), 4);
     assert!(
         calls[..3]
@@ -351,12 +374,17 @@ fn a_new_session_waits_for_the_window_and_its_page() {
 fn navigation_waits_for_the_new_page() {
     let driver = Driver::new(Fake::default(), "t0k");
     let id = session(&driver);
-    driver.bridge.states.lock().unwrap().extend([
-        Ok(json!("leaving")),
-        Err(WebDriverError::new("timeout", "lost while unloading")),
-        Ok(json!("loading")),
-        Ok(json!("complete")),
-    ]);
+    driver
+        .bridge
+        .states
+        .lock()
+        .expect("acquire mutex lock")
+        .extend([
+            Ok(json!("leaving")),
+            Err(WebDriverError::new("timeout", "lost while unloading")),
+            Ok(json!("loading")),
+            Ok(json!("complete")),
+        ]);
     let response = driver.handle(
         "POST",
         &format!("/t0k/session/{id}/url"),
@@ -364,7 +392,15 @@ fn navigation_waits_for_the_new_page() {
         br#"{"url":"https://example.com"}"#,
     );
     assert_eq!(response.status, 200);
-    assert_eq!(driver.bridge.calls.lock().unwrap().len(), 5);
+    assert_eq!(
+        driver
+            .bridge
+            .calls
+            .lock()
+            .expect("acquire mutex lock")
+            .len(),
+        5
+    );
 }
 
 #[test]
@@ -391,7 +427,7 @@ fn the_window_rect_comes_from_the_native_window() {
         );
     }
     assert_eq!(
-        *driver.bridge.windows.lock().unwrap(),
+        *driver.bridge.windows.lock().expect("acquire mutex lock"),
         vec![
             WindowCommand::Rect,
             WindowCommand::SetRect {
@@ -405,7 +441,14 @@ fn the_window_rect_comes_from_the_native_window() {
             WindowCommand::Fullscreen,
         ]
     );
-    assert!(driver.bridge.calls.lock().unwrap().is_empty());
+    assert!(
+        driver
+            .bridge
+            .calls
+            .lock()
+            .expect("acquire mutex lock")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -426,7 +469,14 @@ fn a_window_rect_that_is_not_one_is_refused() {
             String::from_utf8_lossy(body)
         );
     }
-    assert!(driver.bridge.windows.lock().unwrap().is_empty());
+    assert!(
+        driver
+            .bridge
+            .windows
+            .lock()
+            .expect("acquire mutex lock")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -502,12 +552,17 @@ fn a_script_may_run_as_long_as_the_script_timeout() {
         None,
         br#"{"script":45000}"#,
     );
-    driver.bridge.waits.lock().unwrap().clear();
+    driver
+        .bridge
+        .waits
+        .lock()
+        .expect("acquire mutex lock")
+        .clear();
     let url = format!("/t0k/session/{id}/execute/async");
     let body = br#"{"script":"arguments[0](1)","args":[]}"#;
     assert_eq!(driver.handle("POST", &url, None, body).status, 200);
     assert_eq!(
-        driver.bridge.waits.lock().unwrap()[0],
+        driver.bridge.waits.lock().expect("acquire mutex lock")[0],
         Duration::from_secs(45)
     );
     // A script that runs out of time says so with the W3C code.
@@ -547,7 +602,7 @@ fn the_implicit_wait_looks_again_until_something_matches() {
     };
     assert_eq!(find("element").body["value"], reference);
     assert_eq!(find("elements").body["value"], json!([reference]));
-    let calls = driver.bridge.calls.lock().unwrap();
+    let calls = driver.bridge.calls.lock().expect("acquire mutex lock");
     assert_eq!(calls.iter().filter(|(op, _)| op == "find").count(), 4);
 }
 
@@ -558,7 +613,7 @@ fn unsupported_and_unknown_commands_say_so() {
     let started = driver.handle("POST", "/t0k/session", None, b"{}");
     let id = started.body["value"]["sessionId"]
         .as_str()
-        .unwrap()
+        .expect("JSON value should be a string")
         .to_owned();
     let shot = driver.handle("GET", &format!("/t0k/session/{id}/screenshot"), None, b"");
     assert_eq!(
@@ -604,7 +659,7 @@ fn user_prompts_are_answered_by_the_page() {
     );
     let dialog = |args: Value| ("dialog".to_owned(), args);
     assert_eq!(
-        *driver.bridge.calls.lock().unwrap(),
+        *driver.bridge.calls.lock().expect("acquire mutex lock"),
         vec![
             dialog(json!({ "action": "text" })),
             dialog(json!({ "action": "text" })),
@@ -629,7 +684,8 @@ fn frames_are_entered_by_index_or_element_and_left_for_the_parent_or_top() {
     );
     let id = session(&driver);
     let url = format!("/t0k/session/{id}/frame");
-    let element = serde_json::to_vec(&json!({ "id": { ELEMENT_KEY: "e7" } })).unwrap();
+    let element = serde_json::to_vec(&json!({ "id": { ELEMENT_KEY: "e7" } }))
+        .expect("serialize JSON to bytes");
     for body in [&br#"{"id":2}"#[..], &element, br#"{"id":null}"#] {
         assert_eq!(driver.handle("POST", &url, None, body).status, 200);
     }
@@ -642,7 +698,7 @@ fn frames_are_entered_by_index_or_element_and_left_for_the_parent_or_top() {
     );
     let frame = |args: Value| ("frame".to_owned(), args);
     assert_eq!(
-        *driver.bridge.calls.lock().unwrap(),
+        *driver.bridge.calls.lock().expect("acquire mutex lock"),
         vec![
             frame(json!({ "index": 2 })),
             frame(json!({ "element": "e7" })),
@@ -674,7 +730,14 @@ fn a_frame_that_is_not_one_is_refused() {
             String::from_utf8_lossy(body)
         );
     }
-    assert!(driver.bridge.calls.lock().unwrap().is_empty());
+    assert!(
+        driver
+            .bridge
+            .calls
+            .lock()
+            .expect("acquire mutex lock")
+            .is_empty()
+    );
 }
 
 /// The body thirtyfour 0.37 sends for `double_click_element`: the key
@@ -693,7 +756,7 @@ fn double_click(move_ms: u64) -> Vec<u8> {
             "actions": [onto, down, up, down, up],
         },
     ] }))
-    .unwrap()
+    .expect("serialize JSON to bytes")
 }
 
 #[test]
@@ -708,14 +771,14 @@ fn actions_run_tick_by_tick_and_each_tick_lasts_its_longest_move_or_pause() {
     );
     assert_eq!(done.status, 200, "{}", done.body);
     assert_eq!(
-        *driver.bridge.sleeps.lock().unwrap(),
+        *driver.bridge.sleeps.lock().expect("acquire mutex lock"),
         vec![Duration::from_millis(120)]
     );
     let input = |action: Value| ("input".to_owned(), json!({ "actions": [action] }));
     let down = json!({ "source": "pointer", "type": "pointerDown", "button": 0 });
     let up = json!({ "source": "pointer", "type": "pointerUp", "button": 0 });
     assert_eq!(
-        *driver.bridge.calls.lock().unwrap(),
+        *driver.bridge.calls.lock().expect("acquire mutex lock"),
         vec![
             input(json!({
                 "source": "pointer",
@@ -750,11 +813,11 @@ fn key_actions_go_to_the_page_and_a_pause_alone_does_not() {
         "POST",
         &format!("/t0k/session/{id}/actions"),
         None,
-        &serde_json::to_vec(&body).unwrap(),
+        &serde_json::to_vec(&body).expect("serialize JSON to bytes"),
     );
     assert_eq!(done.status, 200, "{}", done.body);
     assert_eq!(
-        *driver.bridge.sleeps.lock().unwrap(),
+        *driver.bridge.sleeps.lock().expect("acquire mutex lock"),
         vec![Duration::from_millis(60)]
     );
     let key = |kind: &str, value: &str| {
@@ -764,7 +827,7 @@ fn key_actions_go_to_the_page_and_a_pause_alone_does_not() {
         )
     };
     assert_eq!(
-        *driver.bridge.calls.lock().unwrap(),
+        *driver.bridge.calls.lock().expect("acquire mutex lock"),
         vec![
             key("keyDown", "a"),
             key("keyUp", "a"),
@@ -795,7 +858,7 @@ fn actions_that_are_not_simulated_are_unsupported_and_nothing_runs() {
             "POST",
             &format!("/t0k/session/{id}/actions"),
             None,
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize JSON to bytes"),
         );
         assert_eq!(
             (refused.status, refused.body["value"]["error"].as_str()),
@@ -803,7 +866,14 @@ fn actions_that_are_not_simulated_are_unsupported_and_nothing_runs() {
             "{body}"
         );
     }
-    assert!(driver.bridge.calls.lock().unwrap().is_empty());
+    assert!(
+        driver
+            .bridge
+            .calls
+            .lock()
+            .expect("acquire mutex lock")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -839,7 +909,7 @@ fn actions_that_are_not_ones_are_refused() {
             "POST",
             &format!("/t0k/session/{id}/actions"),
             None,
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize JSON to bytes"),
         );
         assert_eq!(
             (refused.status, refused.body["value"]["error"].as_str()),
@@ -847,7 +917,14 @@ fn actions_that_are_not_ones_are_refused() {
             "{body}"
         );
     }
-    assert!(driver.bridge.calls.lock().unwrap().is_empty());
+    assert!(
+        driver
+            .bridge
+            .calls
+            .lock()
+            .expect("acquire mutex lock")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -857,7 +934,7 @@ fn releasing_the_actions_lets_go_of_keys_and_buttons() {
     let released = driver.handle("DELETE", &format!("/t0k/session/{id}/actions"), None, b"");
     assert_eq!(released.status, 200);
     assert_eq!(
-        *driver.bridge.calls.lock().unwrap(),
+        *driver.bridge.calls.lock().expect("acquire mutex lock"),
         vec![("release".to_owned(), json!({}))]
     );
 }
@@ -881,7 +958,7 @@ fn screenshots_come_from_the_bridge_and_an_element_is_cut_out_of_one() {
     );
     assert_eq!((element.status, &element.body["value"]), (200, &json!(PNG)));
     assert_eq!(
-        *driver.bridge.shots.lock().unwrap(),
+        *driver.bridge.shots.lock().expect("acquire mutex lock"),
         vec![
             None,
             Some(ViewportRect {
@@ -893,7 +970,7 @@ fn screenshots_come_from_the_bridge_and_an_element_is_cut_out_of_one() {
         ]
     );
     assert_eq!(
-        *driver.bridge.calls.lock().unwrap(),
+        *driver.bridge.calls.lock().expect("acquire mutex lock"),
         vec![("prop".to_owned(), json!({ "id": "e1", "what": "viewrect" }))]
     );
 }
@@ -1032,7 +1109,7 @@ fn window_handles_are_sorted_active_window_is_tracked_and_empty_windows_error() 
     );
 
     // Simulate closing all windows.
-    *driver.bridge.handles.lock().unwrap() = Some(Vec::new());
+    *driver.bridge.handles.lock().expect("acquire mutex lock") = Some(Vec::new());
     let empty = driver.handle(
         "GET",
         &format!("/t0k/session/{id}/window/handles"),
@@ -1068,7 +1145,7 @@ fn url_path_segments_are_percent_decoded_after_splitting() {
     );
     assert_eq!(css.status, 200);
 
-    let calls = driver.bridge.calls.lock().unwrap();
+    let calls = driver.bridge.calls.lock().expect("acquire mutex lock");
     assert_eq!(
         calls[0],
         (

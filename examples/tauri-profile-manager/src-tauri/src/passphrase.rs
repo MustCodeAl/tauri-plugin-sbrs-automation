@@ -359,7 +359,8 @@ mod tests {
     fn the_environment_variable_wins_over_the_keychain() {
         let keychain = MemorySecretStore::holding("from-keychain");
 
-        let (passphrase, source) = resolve_passphrase(Some(FAKE), &keychain, true).unwrap();
+        let (passphrase, source) =
+            resolve_passphrase(Some(FAKE), &keychain, true).expect("resolve vault passphrase");
 
         assert_eq!(passphrase.expose(), FAKE);
         assert_eq!(source, PassphraseSource::Environment);
@@ -370,7 +371,8 @@ mod tests {
     fn the_environment_variable_is_used_without_consulting_a_broken_keychain() {
         let keychain = MemorySecretStore::failing(Fault::Read);
 
-        let (_, source) = resolve_passphrase(Some(FAKE), &keychain, false).unwrap();
+        let (_, source) =
+            resolve_passphrase(Some(FAKE), &keychain, false).expect("resolve vault passphrase");
 
         assert_eq!(source, PassphraseSource::Environment);
     }
@@ -379,7 +381,8 @@ mod tests {
     fn an_empty_environment_variable_is_an_error_not_a_silent_fallback() {
         let keychain = MemorySecretStore::holding("from-keychain");
 
-        let error = resolve_passphrase(Some(""), &keychain, true).unwrap_err();
+        let error = resolve_passphrase(Some(""), &keychain, true)
+            .expect_err("resolve passphrase should fail");
 
         assert_eq!(error, PassphraseError::EnvEmpty);
     }
@@ -388,7 +391,8 @@ mod tests {
     fn a_stored_passphrase_is_read_back_from_the_keychain() {
         let keychain = MemorySecretStore::holding("from-keychain");
 
-        let (passphrase, source) = resolve_passphrase(None, &keychain, true).unwrap();
+        let (passphrase, source) =
+            resolve_passphrase(None, &keychain, true).expect("resolve vault passphrase");
 
         assert_eq!(passphrase.expose(), "from-keychain");
         assert_eq!(source, PassphraseSource::Keychain);
@@ -399,7 +403,8 @@ mod tests {
     fn the_first_run_generates_a_256_bit_passphrase_and_keeps_it() {
         let keychain = MemorySecretStore::empty();
 
-        let (passphrase, source) = resolve_passphrase(None, &keychain, false).unwrap();
+        let (passphrase, source) =
+            resolve_passphrase(None, &keychain, false).expect("resolve vault passphrase");
 
         assert_eq!(source, PassphraseSource::KeychainNew);
         let secret = passphrase.expose();
@@ -411,8 +416,10 @@ mod tests {
 
     #[test]
     fn generated_passphrases_differ() {
-        let first = resolve_passphrase(None, &MemorySecretStore::empty(), false).unwrap();
-        let second = resolve_passphrase(None, &MemorySecretStore::empty(), false).unwrap();
+        let first = resolve_passphrase(None, &MemorySecretStore::empty(), false)
+            .expect("resolve vault passphrase");
+        let second = resolve_passphrase(None, &MemorySecretStore::empty(), false)
+            .expect("resolve vault passphrase");
 
         assert_ne!(first.0.expose(), second.0.expose());
     }
@@ -421,7 +428,8 @@ mod tests {
     fn an_existing_vault_with_no_keychain_item_is_reported_not_regenerated() {
         let keychain = MemorySecretStore::empty();
 
-        let error = resolve_passphrase(None, &keychain, true).unwrap_err();
+        let error =
+            resolve_passphrase(None, &keychain, true).expect_err("resolve passphrase should fail");
 
         assert_eq!(error, PassphraseError::KeychainMissing);
         assert_eq!(
@@ -436,10 +444,11 @@ mod tests {
         let keychain = MemorySecretStore::holding("");
 
         assert_eq!(
-            resolve_passphrase(None, &keychain, true).unwrap_err(),
+            resolve_passphrase(None, &keychain, true).expect_err("resolve passphrase should fail"),
             PassphraseError::KeychainMissing
         );
-        let (passphrase, _) = resolve_passphrase(None, &keychain, false).unwrap();
+        let (passphrase, _) =
+            resolve_passphrase(None, &keychain, false).expect("resolve vault passphrase");
         assert_eq!(passphrase.expose().len(), 64);
     }
 
@@ -447,7 +456,8 @@ mod tests {
     fn a_keychain_that_cannot_be_read_is_not_treated_as_empty() {
         let keychain = MemorySecretStore::failing(Fault::Read);
 
-        let error = resolve_passphrase(None, &keychain, false).unwrap_err();
+        let error =
+            resolve_passphrase(None, &keychain, false).expect_err("resolve passphrase should fail");
 
         assert!(matches!(error, PassphraseError::Keychain(_)), "{error}");
         assert_eq!(keychain.writes(), 0);
@@ -457,7 +467,8 @@ mod tests {
     fn a_keychain_that_cannot_be_written_stops_the_first_run() {
         let keychain = MemorySecretStore::failing(Fault::Write);
 
-        let error = resolve_passphrase(None, &keychain, false).unwrap_err();
+        let error =
+            resolve_passphrase(None, &keychain, false).expect_err("resolve passphrase should fail");
 
         assert!(matches!(error, PassphraseError::Keychain(_)), "{error}");
     }
@@ -466,7 +477,8 @@ mod tests {
     fn a_keychain_that_forgets_the_write_stops_the_first_run() {
         let keychain = MemorySecretStore::failing(Fault::ForgetWrites);
 
-        let error = resolve_passphrase(None, &keychain, false).unwrap_err();
+        let error =
+            resolve_passphrase(None, &keychain, false).expect_err("resolve passphrase should fail");
 
         assert!(matches!(error, PassphraseError::Keychain(_)), "{error}");
     }
@@ -482,9 +494,12 @@ mod tests {
     fn errors_never_contain_the_passphrase() {
         let keychain = MemorySecretStore::holding(FAKE);
         let errors = [
-            resolve_passphrase(Some(""), &keychain, true).unwrap_err(),
-            resolve_passphrase(None, &MemorySecretStore::empty(), true).unwrap_err(),
-            resolve_passphrase(None, &MemorySecretStore::failing(Fault::Read), true).unwrap_err(),
+            resolve_passphrase(Some(""), &keychain, true)
+                .expect_err("resolve passphrase should fail"),
+            resolve_passphrase(None, &MemorySecretStore::empty(), true)
+                .expect_err("resolve passphrase should fail"),
+            resolve_passphrase(None, &MemorySecretStore::failing(Fault::Read), true)
+                .expect_err("resolve passphrase should fail"),
         ];
 
         for error in errors {

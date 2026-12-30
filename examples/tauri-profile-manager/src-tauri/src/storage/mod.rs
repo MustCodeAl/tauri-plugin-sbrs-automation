@@ -565,11 +565,15 @@ mod tests {
     }
 
     fn write_legacy(dir: &Path, file: &str, value: &Value) {
-        std::fs::write(dir.join(file), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+        std::fs::write(
+            dir.join(file),
+            serde_json::to_vec_pretty(value).expect("serialize JSON to bytes"),
+        )
+        .expect("serialize JSON to bytes");
     }
 
     fn legacy_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         write_legacy(
             dir.path(),
             "profiles.json",
@@ -605,7 +609,9 @@ mod tests {
     impl LossyStore {
         async fn new(corrupt_id: Option<&'static str>, drop_id: Option<&'static str>) -> Self {
             Self {
-                inner: ProfileVault::in_memory(FAKE).await.unwrap(),
+                inner: ProfileVault::in_memory(FAKE)
+                    .await
+                    .expect("ProfileVault::in_memory should succeed"),
                 corrupt_id,
                 drop_id,
                 puts: Mutex::new(0),
@@ -620,7 +626,7 @@ mod tests {
             id: &str,
             doc: &Value,
         ) -> Result<(), StorageError> {
-            *self.puts.lock().unwrap() += 1;
+            *self.puts.lock().expect("acquire mutex lock") += 1;
             if self.drop_id == Some(id) {
                 return Ok(());
             }
@@ -696,7 +702,7 @@ mod tests {
 
         let report = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap()
+            .expect("migrate legacy storage")
             .expect("there was something to import");
 
         assert_eq!(report.imported, 4);
@@ -704,30 +710,45 @@ mod tests {
         for file in ["profiles.json", "tags.json", "folders.json"] {
             assert!(!exists(dir.path(), file), "{file} should be gone");
         }
-        let profiles: Vec<Profile> = load_typed(&store, PROFILES).await.unwrap();
+        let profiles: Vec<Profile> = load_typed(&store, PROFILES)
+            .await
+            .expect("load typed record");
         let names: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "Beta"]);
         assert_eq!(profiles[0].cookies[0].value, FAKE_COOKIE);
         assert_eq!(profiles[0].cookies[0].expires, Some(1_893_456_000.0));
-        assert_eq!(load_typed::<_, Tag>(&store, TAGS).await.unwrap().len(), 1);
         assert_eq!(
-            load_typed::<_, Folder>(&store, FOLDERS).await.unwrap()[0].name,
+            load_typed::<_, Tag>(&store, TAGS)
+                .await
+                .expect("load typed record")
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_typed::<_, Folder>(&store, FOLDERS)
+                .await
+                .expect("load typed record")[0]
+                .name,
             "Clients"
         );
         assert!(
-            store.doc(META, IMPORT_MARKER).await.unwrap().is_none(),
+            store
+                .doc(META, IMPORT_MARKER)
+                .await
+                .expect("build document")
+                .is_none(),
             "the bookkeeping record is removed once the files are gone"
         );
     }
 
     #[tokio::test]
     async fn nothing_to_import_is_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let store = LossyStore::new(None, None).await;
 
         let report = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap();
+            .expect("migrate legacy storage");
 
         assert_eq!(report, None);
     }
@@ -739,7 +760,7 @@ mod tests {
 
         let error = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap_err();
+            .expect_err("migrate legacy should fail");
 
         assert!(
             matches!(
@@ -752,7 +773,11 @@ mod tests {
             assert!(exists(dir.path(), file), "{file} must not be deleted");
         }
         assert!(
-            store.doc(META, IMPORT_MARKER).await.unwrap().is_none(),
+            store
+                .doc(META, IMPORT_MARKER)
+                .await
+                .expect("build document")
+                .is_none(),
             "an unverified import leaves no record that it was verified"
         );
     }
@@ -764,7 +789,7 @@ mod tests {
 
         let error = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap_err();
+            .expect_err("migrate legacy should fail");
 
         assert!(
             matches!(
@@ -791,7 +816,7 @@ mod tests {
 
         let error = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap_err();
+            .expect_err("migrate legacy should fail");
 
         assert!(
             matches!(
@@ -810,12 +835,12 @@ mod tests {
             dir.path().join("profiles.json"),
             format!("[{{\"cookies\": \"{FAKE_COOKIE}\" "),
         )
-        .unwrap();
+        .expect("write test file");
         let store = LossyStore::new(None, None).await;
 
         let error = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap_err();
+            .expect_err("migrate legacy should fail");
 
         assert!(
             matches!(
@@ -827,7 +852,11 @@ mod tests {
             ),
             "{error}"
         );
-        assert_eq!(*store.puts.lock().unwrap(), 0, "nothing may be written");
+        assert_eq!(
+            *store.puts.lock().expect("acquire mutex lock"),
+            0,
+            "nothing may be written"
+        );
         assert!(exists(dir.path(), "tags.json"));
         assert!(
             !error.to_string().contains(FAKE_COOKIE),
@@ -847,7 +876,7 @@ mod tests {
 
         let error = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap_err();
+            .expect_err("migrate legacy should fail");
 
         assert!(
             matches!(
@@ -860,12 +889,12 @@ mod tests {
             "{error}"
         );
         assert!(!error.to_string().contains(FAKE_COOKIE));
-        assert_eq!(*store.puts.lock().unwrap(), 0);
+        assert_eq!(*store.puts.lock().expect("acquire mutex lock"), 0);
     }
 
     #[tokio::test]
     async fn a_repeated_id_keeps_the_later_entry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         write_legacy(
             dir.path(),
             "profiles.json",
@@ -875,9 +904,11 @@ mod tests {
 
         migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap();
+            .expect("migrate legacy storage");
 
-        let profiles: Vec<Profile> = load_typed(&store, PROFILES).await.unwrap();
+        let profiles: Vec<Profile> = load_typed(&store, PROFILES)
+            .await
+            .expect("load typed record");
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "Second");
     }
@@ -899,11 +930,16 @@ mod tests {
 
         let report = migrate_legacy(&store, dir.path(), &stubborn)
             .await
-            .unwrap()
-            .unwrap();
+            .expect("migrate legacy storage")
+            .expect("legacy migration report should be present");
 
         assert_eq!(report.not_removed, ["tags.json"]);
-        assert!(report.warning().unwrap().contains("tags.json"));
+        assert!(
+            report
+                .warning()
+                .expect("warning should succeed")
+                .contains("tags.json")
+        );
         assert!(!exists(dir.path(), "profiles.json"));
         assert!(exists(dir.path(), "tags.json"));
 
@@ -911,12 +947,12 @@ mod tests {
         // tags.json; it must delete it, not import it over those edits.
         let mut edited: Profile = load_typed::<_, Profile>(&store, PROFILES)
             .await
-            .unwrap()
+            .expect("load typed record")
             .remove(0);
         edited.name = "Edited in the vault".into();
         put_typed(&store, PROFILES, &edited.id.clone(), &edited)
             .await
-            .unwrap();
+            .expect("put typed should succeed");
         write_legacy(
             dir.path(),
             "tags.json",
@@ -925,14 +961,22 @@ mod tests {
 
         let second = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap()
-            .unwrap();
+            .expect("migrate legacy storage")
+            .expect("legacy migration report should be present");
 
         assert!(second.not_removed.is_empty());
         assert!(!exists(dir.path(), "tags.json"));
-        let profiles: Vec<Profile> = load_typed(&store, PROFILES).await.unwrap();
+        let profiles: Vec<Profile> = load_typed(&store, PROFILES)
+            .await
+            .expect("load typed record");
         assert_eq!(profiles[0].name, "Edited in the vault");
-        assert!(store.doc(META, IMPORT_MARKER).await.unwrap().is_none());
+        assert!(
+            store
+                .doc(META, IMPORT_MARKER)
+                .await
+                .expect("build document")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -949,7 +993,9 @@ mod tests {
                 }
             })
         };
-        migrate_legacy(&store, dir.path(), &stubborn).await.unwrap();
+        migrate_legacy(&store, dir.path(), &stubborn)
+            .await
+            .expect("migrate legacy storage");
         write_legacy(
             dir.path(),
             "tags.json",
@@ -958,7 +1004,7 @@ mod tests {
 
         let error = migrate_legacy(&store, dir.path(), &really_remove)
             .await
-            .unwrap_err();
+            .expect_err("migrate legacy should fail");
 
         assert!(
             matches!(
@@ -971,14 +1017,14 @@ mod tests {
             exists(dir.path(), "tags.json"),
             "the file must be left alone"
         );
-        let tags: Vec<Tag> = load_typed(&store, TAGS).await.unwrap();
+        let tags: Vec<Tag> = load_typed(&store, TAGS).await.expect("load typed record");
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].name, "Work", "the different file was not imported");
     }
 
     #[tokio::test]
     async fn a_fresh_install_gets_the_sample_profiles_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let keychain = MemorySecretStore::empty();
 
         let first = open_storage(dir.path(), None, &keychain).await;
@@ -999,7 +1045,10 @@ mod tests {
 
         // Delete both samples; they must not come back.
         for profile in &first.data.profiles {
-            storage.delete_profile(&profile.id).await.unwrap();
+            storage
+                .delete_profile(&profile.id)
+                .await
+                .expect("delete profile");
         }
         drop(first);
         let second = open_storage(dir.path(), None, &keychain).await;
@@ -1009,7 +1058,7 @@ mod tests {
 
     #[tokio::test]
     async fn changes_survive_closing_and_reopening() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
         let StorageState::Ready {
             storage, source, ..
@@ -1018,9 +1067,13 @@ mod tests {
             panic!("expected a ready store");
         };
         assert_eq!(source, PassphraseSource::Environment);
-        let mut profile: Profile = serde_json::from_value(profile_json("keep", "Kept")).unwrap();
+        let mut profile: Profile =
+            serde_json::from_value(profile_json("keep", "Kept")).expect("deserialize JSON value");
         profile.cookies[0].value = FAKE_COOKIE.into();
-        storage.put_profile(&profile).await.unwrap();
+        storage
+            .put_profile(&profile)
+            .await
+            .expect("put profile in storage");
         storage
             .put_tag(&Tag {
                 id: "t".into(),
@@ -1028,14 +1081,14 @@ mod tests {
                 color: "#000000".into(),
             })
             .await
-            .unwrap();
+            .expect("put tag should succeed");
         storage
             .put_folder(&Folder {
                 id: "f".into(),
                 name: "Folder".into(),
             })
             .await
-            .unwrap();
+            .expect("put folder should succeed");
         drop(storage);
 
         let reopened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
@@ -1046,7 +1099,7 @@ mod tests {
             .profiles
             .iter()
             .find(|p| p.id == "keep")
-            .unwrap();
+            .expect("matching item should exist");
         assert_eq!(kept.cookies[0].value, FAKE_COOKIE);
         assert_eq!(reopened.data.tags.len(), 1);
         assert!(reopened.data.folders.iter().any(|f| f.id == "f"));
@@ -1054,19 +1107,23 @@ mod tests {
 
     #[tokio::test]
     async fn the_vault_file_holds_no_clear_text() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
         let StorageState::Ready { storage, .. } = opened.state else {
             panic!("expected a ready store");
         };
-        let profile: Profile =
-            serde_json::from_value(profile_json("p", "Recognisable Name")).unwrap();
-        storage.put_profile(&profile).await.unwrap();
+        let profile: Profile = serde_json::from_value(profile_json("p", "Recognisable Name"))
+            .expect("deserialize JSON value");
+        storage
+            .put_profile(&profile)
+            .await
+            .expect("put profile in storage");
         drop(storage);
 
         // Scan every file in the vault directory so WAL files are checked for plaintext leaks too.
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        for entry in std::fs::read_dir(dir.path()).expect("read directory") {
+            let bytes = std::fs::read(entry.expect("entry should succeed").path())
+                .expect("read file bytes");
             let text = String::from_utf8_lossy(&bytes);
             for secret in [FAKE_COOKIE, FAKE_PROXY_PASSWORD, "Recognisable Name"] {
                 assert!(!text.contains(secret), "{secret} is in the clear on disk");
@@ -1076,15 +1133,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrong_passphrase_is_an_error_and_leaves_the_vault_intact() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
         let StorageState::Ready { storage, .. } = opened.state else {
             panic!("expected a ready store");
         };
         storage
-            .put_profile(&serde_json::from_value(profile_json("p", "Precious")).unwrap())
+            .put_profile(
+                &serde_json::from_value(profile_json("p", "Precious"))
+                    .expect("deserialize JSON value"),
+            )
             .await
-            .unwrap();
+            .expect("deserialize JSON value");
         drop(storage);
 
         let wrong = open_storage(
@@ -1112,7 +1172,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_existing_vault_with_no_keychain_item_is_unavailable_not_recreated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
         assert!(matches!(opened.state, StorageState::Ready { .. }));
         drop(opened);
@@ -1129,7 +1189,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_broken_keychain_makes_the_store_unavailable_with_a_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
 
         let opened = open_storage(dir.path(), None, &MemorySecretStore::failing(Fault::Read)).await;
 
@@ -1171,7 +1231,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_import_makes_the_store_unavailable_and_keeps_the_files() {
         let dir = legacy_dir();
-        std::fs::write(dir.path().join("tags.json"), "not json").unwrap();
+        std::fs::write(dir.path().join("tags.json"), "not json").expect("write test file");
 
         let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
 
@@ -1195,7 +1255,7 @@ mod tests {
 
         assert!(!status.ok);
         assert!(status.error.is_some());
-        let json = serde_json::to_string(&status).unwrap();
+        let json = serde_json::to_string(&status).expect("serialize JSON to string");
         assert!(!json.contains(FAKE));
     }
 
@@ -1217,9 +1277,9 @@ mod tests {
     /// runtime, so it has to work when opened on one and used on another.
     #[test]
     fn the_vault_works_across_runtimes() {
-        let dir = tempfile::tempdir().unwrap();
-        let opening = tokio::runtime::Runtime::new().unwrap();
-        let using = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let opening = tokio::runtime::Runtime::new().expect("construct instance");
+        let using = tokio::runtime::Runtime::new().expect("construct instance");
 
         let opened = opening.block_on(open_storage(
             dir.path(),
@@ -1231,16 +1291,20 @@ mod tests {
             panic!("expected a ready store");
         };
         using.block_on(async {
-            let profile: Profile = serde_json::from_value(profile_json("x", "Across")).unwrap();
-            storage.put_profile(&profile).await.unwrap();
-            let loaded = storage.load().await.unwrap();
+            let profile: Profile = serde_json::from_value(profile_json("x", "Across"))
+                .expect("deserialize JSON value");
+            storage
+                .put_profile(&profile)
+                .await
+                .expect("put profile in storage");
+            let loaded = storage.load().await.expect("load state or data");
             assert!(loaded.profiles.iter().any(|p| p.name == "Across"));
         });
     }
 
     #[tokio::test]
     async fn workspaces_bookmarks_and_auth_persist_across_reopen() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let opened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;
         let StorageState::Ready { storage, .. } = opened.state else {
             panic!("expected ready store");
@@ -1257,7 +1321,10 @@ mod tests {
             id: "ws-team".into(),
             name: "Team Alpha".into(),
         };
-        storage.put_workspace(&workspace).await.unwrap();
+        storage
+            .put_workspace(&workspace)
+            .await
+            .expect("put workspace should succeed");
 
         let bookmark = Bookmark {
             id: "bm-1".into(),
@@ -1266,7 +1333,10 @@ mod tests {
             url: "https://example.com/docs".into(),
             folder: Some("Work".into()),
         };
-        storage.put_bookmark(&bookmark).await.unwrap();
+        storage
+            .put_bookmark(&bookmark)
+            .await
+            .expect("put bookmark should succeed");
 
         let auth = StoredAuth {
             user: Some(crate::auth::StoredUser {
@@ -1279,7 +1349,10 @@ mod tests {
                 enabled: true,
             }),
         };
-        storage.put_auth(&auth).await.unwrap();
+        storage
+            .put_auth(&auth)
+            .await
+            .expect("put auth should succeed");
         drop(storage);
 
         let reopened = open_storage(dir.path(), Some(FAKE), &MemorySecretStore::empty()).await;

@@ -724,7 +724,7 @@ mod tests {
             },
             &[],
         )
-        .unwrap();
+        .expect("validate request should succeed");
 
         let report = run_multi_login_with_browser(&browser, &validated).await;
 
