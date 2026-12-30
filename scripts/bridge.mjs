@@ -4,14 +4,15 @@
 // bridge.js fails `cargo test`. Run it with `bun run bridge`.
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process'; // check-agent-ignore
+import { fileURLToPath } from 'node:url';
 
 const source = new URL('../src/bridge.ts', import.meta.url);
 const target = new URL('../src/bridge.js', import.meta.url);
 
 const build = spawnSync(
   process.execPath,
-  ['build', source.pathname, '--target=browser', '--format=iife'],
+  ['build', fileURLToPath(source), '--target=browser', '--format=iife'],
   { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
 );
 if (build.status !== 0) {
@@ -21,4 +22,4 @@ if (build.status !== 0) {
 
 const hash = createHash('sha256').update(readFileSync(source)).digest('hex');
 const header = `// Generated from src/bridge.ts (sha256: ${hash}); edit bridge.ts and run "bun run bridge".\n`;
-writeFileSync(target, header + build.stdout);
+writeFileSync(target, header + build.stdout); // check-agent-ignore

@@ -58,11 +58,11 @@ mod appkit {
 
     /// What the `NSWindow` says, read on the main thread.
     pub(super) fn describe<R: Runtime>(window: &WebviewWindow<R>) -> String {
-        let (sender, answer) = mpsc::channel();
+        let (sender, answer) = mpsc::sync_channel(1);
         let target = window.clone();
         if window
             .run_on_main_thread(move || {
-                if sender.send(read(&target)).is_err() {
+                if sender.try_send(read(&target)).is_err() {
                     // The caller may have already timed out.
                 }
             })

@@ -305,7 +305,11 @@
                 <option value="chrome">chrome</option>
                 <option value="chromium">chromium</option>
                 <option value="edge">edge</option>
+                <option value="brave">brave</option>
+                <option value="opera">opera</option>
+                <option value="vivaldi">vivaldi</option>
                 <option value="firefox">firefox</option>
+                <option value="safari">safari</option>
               </select>
             </div>
             <div class="field">
@@ -388,10 +392,10 @@
             <label for="profile-engine">Engine</label>
             <select id="profile-engine" aria-describedby="engine-hint">
               <option value="WebDriver">WebDriver (Selenium container)</option>
-              <option value="PureCdp">Pure CDP (Chrome on this computer)</option>
+              <option value="PureCdp">Pure CDP (Chromium browser on this computer)</option>
             </select>
             <small id="engine-hint" class="muted">
-              Pure CDP starts Chrome itself: no Docker and no WebDriver URL.
+              Pure CDP starts a Chromium-based browser directly: no Docker and no WebDriver URL.
             </small>
           </div>
           <div class="field">
@@ -404,8 +408,21 @@
               <option value="Chrome">Chrome</option>
               <option value="Chromium">Chromium</option>
               <option value="Edge">Edge</option>
+              <option value="Brave">Brave</option>
+              <option value="Opera">Opera</option>
+              <option value="Vivaldi">Vivaldi</option>
               <option value="Firefox">Firefox</option>
+              <option value="Safari">Safari</option>
             </select>
+          </div>
+          <div class="field">
+            <label for="browser-core-id">Browser core ID (optional)</label>
+            <input id="browser-core-id" name="browser_core_id" list="browser-core-options" placeholder="system-brave or managed core ID" />
+            <datalist id="browser-core-options"></datalist>
+          </div>
+          <div class="field">
+            <label for="executable-path">Executable path (optional)</label>
+            <input id="executable-path" name="executable_path" placeholder="/path/to/browser" />
           </div>
           <div class="field">
             <label for="profile-mode">Driver mode</label>
@@ -444,8 +461,8 @@
             <input id="accuracy" type="number" step="any" />
           </div>
           <div class="field">
-            <label for="user-data-dir">User data dir (Pure CDP, optional)</label>
-            <input id="user-data-dir" name="user_data_dir" placeholder="/path/to/chrome-profile" />
+            <label for="user-data-dir">User data dir (optional)</label>
+            <input id="user-data-dir" name="user_data_dir" placeholder="/path/to/browser-profile" />
           </div>
           <fieldset class="field tags-field">
             <legend>Tags</legend>

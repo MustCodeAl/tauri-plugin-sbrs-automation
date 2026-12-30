@@ -1,11 +1,68 @@
-use super::*;
-use actix_web::{App, http::StatusCode, test};
+use std::net::Ipv4Addr;
 
-fn test_state() -> web::Data<Arc<AppState>> {
-    web::Data::new(Arc::new(AppState::new()))
+use axum::body::Body;
+use axum::http::Request as HttpRequest;
+use serde_json::json;
+use tower::ServiceExt as _;
+
+use crate::models::{Engine, NewProfile, Profile};
+use crate::session::LaunchError;
+
+use super::*;
+
+fn test_state() -> Arc<AppState> {
+    Arc::new(AppState::new())
 }
 
-#[actix_web::test]
+async fn send(router: &Router, req: HttpRequest<Body>) -> Response {
+    router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("infallible router service")
+}
+
+async fn read_body_json(response: Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body");
+    serde_json::from_slice(&bytes).expect("parse response JSON")
+}
+
+fn get_req(uri: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Body::empty())
+        .expect("build GET request")
+}
+
+fn post_req(uri: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .body(Body::empty())
+        .expect("build POST request")
+}
+
+fn delete_req(uri: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method(Method::DELETE)
+        .uri(uri)
+        .body(Body::empty())
+        .expect("build DELETE request")
+}
+
+fn json_post(uri: &str, payload: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_owned()))
+        .expect("build JSON POST request")
+}
+
+#[tokio::test]
 async fn tokens_match_rejects_wrong_and_short_tokens() {
     assert!(tokens_match("abc123", "abc123"));
     assert!(!tokens_match("abc124", "abc123"));
@@ -14,7 +71,7 @@ async fn tokens_match_rejects_wrong_and_short_tokens() {
     assert!(!tokens_match("abc1234", "abc123"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn api_tokens_are_unique_per_run() {
     let first_token = AppState::new().api_token;
     let second_token = AppState::new().api_token;
@@ -26,7 +83,7 @@ async fn api_tokens_are_unique_per_run() {
     assert!(first_token.chars().all(|c| c.is_ascii_hexdigit()));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn cors_allows_only_the_app_window_origins() {
     // A page on an ordinary site must not be in the allow-list, or it
     // could read profile cookies straight out of the API.
@@ -35,81 +92,83 @@ async fn cors_allows_only_the_app_window_origins() {
     assert!(ALLOWED_ORIGINS.contains(&"tauri://localhost"));
 }
 
-/// Initializes the exact app `start_server` serves, CORS included.
-macro_rules! guarded_app {
-    ($state:expr) => {
-        test::init_service(api_app!($state)).await
-    };
-}
-
-#[actix_web::test]
+#[tokio::test]
 async fn request_without_a_token_is_rejected() {
     let state = test_state();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn request_with_a_wrong_token_is_rejected() {
     let state = test_state();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .insert_header((header::AUTHORIZATION, "Bearer not-the-token"))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::AUTHORIZATION, "Bearer not-the-token")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn request_with_the_right_token_is_allowed() {
     let state = test_state();
     let token = state.api_token.clone();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn rebound_host_header_is_rejected_even_with_a_valid_token() {
     let state = test_state();
     let token = state.api_token.clone();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "attacker.example"))
-        .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "attacker.example")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn preflight_from_the_app_window_is_answered_without_a_token() {
     // The browser sends this before every authenticated call and omits the
     // Authorization header, so the token check must not see it.
     let state = test_state();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::default()
-        .method(actix_web::http::Method::OPTIONS)
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::OPTIONS)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .insert_header((header::ORIGIN, "tauri://localhost"))
-        .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
-        .insert_header((header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization"))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::ORIGIN, "tauri://localhost")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert!(
         res.status().is_success(),
         "preflight was refused with {}",
@@ -123,18 +182,19 @@ async fn preflight_from_the_app_window_is_answered_without_a_token() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn preflight_from_another_origin_is_refused() {
     let state = test_state();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::default()
-        .method(actix_web::http::Method::OPTIONS)
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::OPTIONS)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .insert_header((header::ORIGIN, "https://evil.example"))
-        .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert!(
         !res.status().is_success(),
         "a foreign origin's preflight was accepted"
@@ -146,18 +206,20 @@ async fn preflight_from_another_origin_is_refused() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn authenticated_response_to_the_app_window_carries_cors_headers() {
     let state = test_state();
     let token = state.api_token.clone();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .insert_header((header::ORIGIN, "tauri://localhost"))
-        .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::ORIGIN, "tauri://localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
         res.headers()
@@ -167,119 +229,146 @@ async fn authenticated_response_to_the_app_window_carries_cors_headers() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn foreign_origin_is_blocked_even_with_the_right_token() {
     // Defence in depth so even a leaked bearer token cannot let a foreign origin read responses.
     let state = test_state();
     let token = state.api_token.clone();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .insert_header((header::ORIGIN, "https://evil.example"))
-        .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert!(
         !res.status().is_success(),
         "a foreign origin was served profile data"
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn session_start_needs_a_token_too() {
     // This endpoint drives a logged-in browser to a caller-supplied URL,
     // and it is a plain GET, so an unauthenticated one would be reachable
     // from a page with nothing more than an image tag.
     let state = test_state();
-    let app = guarded_app!(state);
-    let req = test::TestRequest::get()
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::GET)
         .uri("/api/v1/profiles/any-id/start?url=https://evil.example")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .to_request();
-    let res = test::call_service(&app, req).await;
+        .header(header::HOST, "127.0.0.1:45001")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[actix_web::test]
+#[tokio::test]
+async fn server_starts_on_tokio_and_shuts_down_gracefully() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind ephemeral loopback listener");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(serve_listener_with_shutdown(
+        listener,
+        test_state(),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    tokio::task::yield_now().await;
+    let _ = shutdown_tx.send(());
+    let served = handle.await.expect("server task should join cleanly");
+    assert!(
+        served.is_ok(),
+        "server should shut down cleanly: {served:?}"
+    );
+}
+
+#[tokio::test]
 async fn version_endpoint() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
-    let req = test::TestRequest::get().uri("/api/v1/version").to_request();
-    let res = test::call_service(&app, req).await;
+    let router = routes(test_state());
+    let res = send(&router, get_req("/api/v1/version")).await;
     assert_eq!(res.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(res).await;
+    let body = read_body_json(res).await;
     assert_eq!(body["status"]["error_code"].as_str(), Some(""));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn profile_crud() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
+    let router = routes(test_state());
 
-    let create = test::TestRequest::post()
-        .uri("/api/v1/profiles")
-        .insert_header(("content-type", "application/json"))
-        .set_payload(r#"{"name":"Test","container_url":"http://localhost:4444","tags":["tag1"]}"#)
-        .to_request();
-    let create_res = test::call_service(&app, create).await;
+    let create_res = send(
+        &router,
+        json_post(
+            "/api/v1/profiles",
+            r#"{"name":"Test","container_url":"http://localhost:4444","tags":["tag1"]}"#,
+        ),
+    )
+    .await;
     assert_eq!(create_res.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(create_res).await;
-    let id = body["data"]["id"].as_str().unwrap().to_string();
+    let body = read_body_json(create_res).await;
+    let id = body["data"]["id"].as_str().unwrap().to_owned();
 
-    let list = test::TestRequest::get()
-        .uri("/api/v1/profiles")
-        .to_request();
-    let list_res = test::call_service(&app, list).await;
-    let list_body: Value = test::read_body_json(list_res).await;
+    let list_res = send(&router, get_req("/api/v1/profiles")).await;
+    let list_body = read_body_json(list_res).await;
     assert_eq!(list_body["data"].as_array().unwrap().len(), 1);
 
-    let get = test::TestRequest::get()
-        .uri(&format!("/api/v1/profiles/{id}"))
-        .to_request();
-    assert_eq!(test::call_service(&app, get).await.status(), StatusCode::OK);
-
-    let update = test::TestRequest::post()
-        .uri(&format!("/api/v1/profiles/{id}"))
-        .insert_header(("content-type", "application/json"))
-        .set_payload(r#"{"name":"Updated"}"#)
-        .to_request();
     assert_eq!(
-        test::call_service(&app, update).await.status(),
+        send(&router, get_req(&format!("/api/v1/profiles/{id}")))
+            .await
+            .status(),
         StatusCode::OK
     );
 
-    let delete = test::TestRequest::delete()
-        .uri(&format!("/api/v1/profiles/{id}"))
-        .to_request();
     assert_eq!(
-        test::call_service(&app, delete).await.status(),
+        send(
+            &router,
+            json_post(&format!("/api/v1/profiles/{id}"), r#"{"name":"Updated"}"#)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        send(&router, delete_req(&format!("/api/v1/profiles/{id}")))
+            .await
+            .status(),
         StatusCode::OK
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn tags_and_folders() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
+    let router = routes(test_state());
 
-    let tag = test::TestRequest::post()
-        .uri("/api/v1/tags")
-        .insert_header(("content-type", "application/json"))
-        .set_payload(r##"{"name":"Work","color":"#ff0000"}"##)
-        .to_request();
-    assert_eq!(test::call_service(&app, tag).await.status(), StatusCode::OK);
-
-    let folder = test::TestRequest::post()
-        .uri("/api/v1/folders")
-        .insert_header(("content-type", "application/json"))
-        .set_payload(r#"{"name":"Clients"}"#)
-        .to_request();
     assert_eq!(
-        test::call_service(&app, folder).await.status(),
+        send(
+            &router,
+            json_post("/api/v1/tags", r##"{"name":"Work","color":"#ff0000"}"##)
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
 
-    let list = test::TestRequest::get().uri("/api/v1/tags").to_request();
-    let list_res = test::call_service(&app, list).await;
-    let body: Value = test::read_body_json(list_res).await;
+    assert_eq!(
+        send(
+            &router,
+            json_post("/api/v1/folders", r#"{"name":"Clients"}"#)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let list_res = send(&router, get_req("/api/v1/tags")).await;
+    let body = read_body_json(list_res).await;
     assert!(!body["data"].as_array().unwrap().is_empty());
 }
 
@@ -287,7 +376,7 @@ const FAKE_PASSPHRASE: &str = "fake-passphrase-for-tests";
 const FAKE_COOKIE: &str = "fake-cookie-value-123";
 
 /// State backed by a real vault in `dir`.
-async fn vault_state(dir: &std::path::Path) -> web::Data<Arc<AppState>> {
+async fn vault_state(dir: &std::path::Path) -> Arc<AppState> {
     let keychain = crate::passphrase::memory::MemorySecretStore::empty();
     let opened = crate::storage::open_storage(dir, Some(FAKE_PASSPHRASE), &keychain).await;
     assert!(
@@ -295,79 +384,57 @@ async fn vault_state(dir: &std::path::Path) -> web::Data<Arc<AppState>> {
         "the vault did not open: {:?}",
         opened.state
     );
-    web::Data::new(Arc::new(AppState::from_opened(opened)))
+    Arc::new(AppState::from_opened(opened))
 }
 
-fn json_post(uri: &str, payload: &str) -> test::TestRequest {
-    test::TestRequest::post()
-        .uri(uri)
-        .insert_header(("content-type", "application/json"))
-        .set_payload(payload.to_owned())
-}
-
-#[actix_web::test]
+#[tokio::test]
 async fn changes_made_through_the_api_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let state = vault_state(dir.path()).await;
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    let router = routes(Arc::clone(&state));
 
-    let created = test::call_service(
-        &app,
+    let created = send(
+        &router,
         json_post(
             "/api/v1/profiles",
             r#"{"name":"Persisted","container_url":"http://localhost:4444"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(created.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(created).await;
+    let body = read_body_json(created).await;
     let id = body["data"]["id"].as_str().unwrap().to_owned();
 
     let cookies = format!(
         r#"{{"profile_id":"{id}","cookies":[{{"name":"session","value":"{FAKE_COOKIE}","domain":".example.com","path":"/"}}]}}"#
     );
-    let imported = test::call_service(
-        &app,
-        json_post("/api/v1/cookie_import", &cookies).to_request(),
-    )
-    .await;
+    let imported = send(&router, json_post("/api/v1/cookie_import", &cookies)).await;
     assert_eq!(imported.status(), StatusCode::OK);
 
-    let renamed = test::call_service(
-        &app,
-        json_post(&format!("/api/v1/profiles/{id}"), r#"{"name":"Renamed"}"#).to_request(),
+    let renamed = send(
+        &router,
+        json_post(&format!("/api/v1/profiles/{id}"), r#"{"name":"Renamed"}"#),
     )
     .await;
     assert_eq!(renamed.status(), StatusCode::OK);
-    let cloned = test::call_service(
-        &app,
-        json_post(&format!("/api/v1/profiles/{id}/clone"), "{}").to_request(),
+    let cloned = send(
+        &router,
+        json_post(&format!("/api/v1/profiles/{id}/clone"), "{}"),
     )
     .await;
     assert_eq!(cloned.status(), StatusCode::OK);
-    let tag = test::call_service(
-        &app,
-        json_post("/api/v1/tags", r#"{"name":"Work"}"#).to_request(),
-    )
-    .await;
+    let tag = send(&router, json_post("/api/v1/tags", r#"{"name":"Work"}"#)).await;
     assert_eq!(tag.status(), StatusCode::OK);
-    let folder = test::call_service(
-        &app,
-        json_post("/api/v1/folders", r#"{"name":"Clients"}"#).to_request(),
+    let folder = send(
+        &router,
+        json_post("/api/v1/folders", r#"{"name":"Clients"}"#),
     )
     .await;
     assert_eq!(folder.status(), StatusCode::OK);
-    let deleted = test::call_service(
-        &app,
-        test::TestRequest::delete()
-            .uri("/api/v1/profiles/profile-a")
-            .to_request(),
-    )
-    .await;
+    let deleted = send(&router, delete_req("/api/v1/profiles/profile-a")).await;
     assert_eq!(deleted.status(), StatusCode::OK);
 
-    drop(app);
+    drop(router);
     drop(state);
     let restarted = vault_state(dir.path()).await;
 
@@ -394,34 +461,31 @@ async fn changes_made_through_the_api_survive_a_restart() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_locked_vault_answers_503_instead_of_an_empty_list() {
     let message = "the profile vault could not be opened: test";
-    let state = web::Data::new(Arc::new(AppState::from_opened(crate::storage::Opened {
+    let state = Arc::new(AppState::from_opened(crate::storage::Opened {
         state: crate::storage::StorageState::Unavailable {
             message: message.to_owned(),
         },
         data: crate::storage::LoadedData::default(),
-    })));
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    }));
+    let router = routes(Arc::clone(&state));
 
     let requests = [
-        test::TestRequest::get()
-            .uri("/api/v1/profiles")
-            .to_request(),
-        test::TestRequest::get().uri("/api/v1/tags").to_request(),
-        test::TestRequest::get().uri("/api/v1/folders").to_request(),
+        get_req("/api/v1/profiles"),
+        get_req("/api/v1/tags"),
+        get_req("/api/v1/folders"),
         json_post(
             "/api/v1/profiles",
             r#"{"name":"Nope","container_url":"http://localhost:4444"}"#,
-        )
-        .to_request(),
-        json_post("/api/v1/tags", r#"{"name":"Nope"}"#).to_request(),
+        ),
+        json_post("/api/v1/tags", r#"{"name":"Nope"}"#),
     ];
     for request in requests {
-        let response = test::call_service(&app, request).await;
+        let response = send(&router, request).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body: Value = test::read_body_json(response).await;
+        let body = read_body_json(response).await;
         assert_eq!(body["status"]["error_code"], "STORAGE_UNAVAILABLE");
         assert_eq!(body["status"]["message"], message);
     }
@@ -429,26 +493,22 @@ async fn a_locked_vault_answers_503_instead_of_an_empty_list() {
     assert!(state.tags.lock().await.is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_profile_the_vault_refuses_is_not_kept_in_memory() {
     let dir = tempfile::tempdir().unwrap();
     let state = vault_state(dir.path()).await;
     let before = state.profiles.lock().await.len();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    let router = routes(Arc::clone(&state));
     // The vault caps ids at 256 bytes, so this write fails.
     let payload = format!(
         r#"{{"id":"{}","name":"Too long","container_url":"http://localhost:4444"}}"#,
         "x".repeat(300)
     );
 
-    let response = test::call_service(
-        &app,
-        json_post("/api/v1/profiles/import", &payload).to_request(),
-    )
-    .await;
+    let response = send(&router, json_post("/api/v1/profiles/import", &payload)).await;
 
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let body: Value = test::read_body_json(response).await;
+    let body = read_body_json(response).await;
     assert_eq!(body["status"]["error_code"], "STORAGE_FAILED");
     assert_eq!(
         state.profiles.lock().await.len(),
@@ -457,18 +517,14 @@ async fn a_profile_the_vault_refuses_is_not_kept_in_memory() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn importing_a_profile_is_routed_to_import_not_to_an_update() {
     let state = test_state();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    let router = routes(Arc::clone(&state));
     let payload =
         r#"{"id":"imported-1","name":"Imported","container_url":"http://localhost:4444"}"#;
 
-    let response = test::call_service(
-        &app,
-        json_post("/api/v1/profiles/import", payload).to_request(),
-    )
-    .await;
+    let response = send(&router, json_post("/api/v1/profiles/import", payload)).await;
 
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
@@ -481,18 +537,14 @@ async fn importing_a_profile_is_routed_to_import_not_to_an_update() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn importing_the_same_profile_twice_keeps_two_profiles_with_different_ids() {
     let state = test_state();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    let router = routes(Arc::clone(&state));
     let payload = r#"{"id":"same","name":"Imported","container_url":"http://localhost:4444"}"#;
 
     for _ in 0..2 {
-        let response = test::call_service(
-            &app,
-            json_post("/api/v1/profiles/import", payload).to_request(),
-        )
-        .await;
+        let response = send(&router, json_post("/api/v1/profiles/import", payload)).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 
@@ -501,91 +553,83 @@ async fn importing_the_same_profile_twice_keeps_two_profiles_with_different_ids(
     assert_ne!(profiles[0].id, profiles[1].id);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_pure_cdp_profile_is_created_without_a_webdriver_url() {
     let state = test_state();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    let router = routes(Arc::clone(&state));
 
-    let response = test::call_service(
-        &app,
+    let response = send(
+        &router,
         json_post(
             "/api/v1/profiles",
             r#"{"name":"Direct","engine":"PureCdp","headless":true}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(response).await;
+    let body = read_body_json(response).await;
     assert_eq!(body["data"]["engine"], "PureCdp");
     assert_eq!(body["data"]["container_url"], "");
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_webdriver_profile_without_a_url_is_a_bad_request() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
+    let router = routes(test_state());
 
-    let response = test::call_service(
-        &app,
-        json_post("/api/v1/profiles", r#"{"name":"Needs a server"}"#).to_request(),
+    let response = send(
+        &router,
+        json_post("/api/v1/profiles", r#"{"name":"Needs a server"}"#),
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn the_engine_can_be_changed_but_not_to_something_unknown() {
     let state = test_state();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-    let created = test::call_service(
-        &app,
+    let router = routes(Arc::clone(&state));
+    let created = send(
+        &router,
         json_post(
             "/api/v1/profiles",
             r#"{"name":"Switch","container_url":"http://localhost:4444"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
-    let body: Value = test::read_body_json(created).await;
+    let body = read_body_json(created).await;
     let id = body["data"]["id"].as_str().unwrap().to_owned();
     let uri = format!("/api/v1/profiles/{id}");
 
-    let switched = test::call_service(
-        &app,
-        json_post(&uri, r#"{"engine":"pure_cdp"}"#).to_request(),
-    )
-    .await;
+    let switched = send(&router, json_post(&uri, r#"{"engine":"pure_cdp"}"#)).await;
     assert_eq!(switched.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(switched).await;
+    let body = read_body_json(switched).await;
     assert_eq!(body["data"]["engine"], "PureCdp");
 
-    let unknown =
-        test::call_service(&app, json_post(&uri, r#"{"engine":"Telnet"}"#).to_request()).await;
+    let unknown = send(&router, json_post(&uri, r#"{"engine":"Telnet"}"#)).await;
     assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
     assert_eq!(state.profiles.lock().await[0].engine, Engine::PureCdp);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_webdriver_profile_cannot_have_its_url_removed() {
     let state = test_state();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
-    let created = test::call_service(
-        &app,
+    let router = routes(Arc::clone(&state));
+    let created = send(
+        &router,
         json_post(
             "/api/v1/profiles",
             r#"{"name":"Keep","container_url":"http://localhost:4444"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
-    let body: Value = test::read_body_json(created).await;
+    let body = read_body_json(created).await;
     let id = body["data"]["id"].as_str().unwrap().to_owned();
 
-    let response = test::call_service(
-        &app,
-        json_post(&format!("/api/v1/profiles/{id}"), r#"{"container_url":""}"#).to_request(),
+    let response = send(
+        &router,
+        json_post(&format!("/api/v1/profiles/{id}"), r#"{"container_url":""}"#),
     )
     .await;
 
@@ -596,37 +640,25 @@ async fn a_webdriver_profile_cannot_have_its_url_removed() {
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn starting_an_unknown_profile_is_a_404() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
+    let router = routes(test_state());
 
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/profiles/nope/start")
-            .to_request(),
-    )
-    .await;
+    let response = send(&router, get_req("/api/v1/profiles/nope/start")).await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn stopping_a_profile_with_no_session_is_a_404() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
+    let router = routes(test_state());
 
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/profiles/nope/stop")
-            .to_request(),
-    )
-    .await;
+    let response = send(&router, get_req("/api/v1/profiles/nope/stop")).await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_launch_failure_reports_the_step_that_failed() {
     let failure = launch_failed(LaunchError::new(
         crate::session::Stage::Cookies,
@@ -638,7 +670,7 @@ async fn a_launch_failure_reports_the_step_that_failed() {
     assert_eq!(failure.inner.body.status.message, "no cookies today");
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn the_webdriver_port_comes_from_the_url_or_defaults_to_4444() {
     assert_eq!(webdriver_port("http://localhost:4445"), 4445);
     assert_eq!(webdriver_port("http://localhost"), 4444);
@@ -646,7 +678,7 @@ async fn the_webdriver_port_comes_from_the_url_or_defaults_to_4444() {
 }
 
 /// A state holding one WebDriver profile, and that profile's id.
-async fn state_with_a_profile() -> (web::Data<Arc<AppState>>, String) {
+async fn state_with_a_profile() -> (Arc<AppState>, String) {
     let state = test_state();
     let new: NewProfile = serde_json::from_value(json!({
         "name": "Subject",
@@ -658,23 +690,22 @@ async fn state_with_a_profile() -> (web::Data<Arc<AppState>>, String) {
     (state, "subject".to_owned())
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn randomizing_sets_a_reproducible_identity_that_the_profile_keeps() {
     let (state, id) = state_with_a_profile().await;
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(state);
 
-    let response = test::call_service(
-        &app,
+    let response = send(
+        &router,
         json_post(
             &format!("/api/v1/profiles/{id}/randomize"),
             r#"{"os":"Macos","seed":7}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(response).await;
+    let body = read_body_json(response).await;
     assert_eq!(body["data"]["seed"], 7);
     assert_eq!(body["data"]["os"], "Macos");
     let user_agent = body["data"]["profile"]["fingerprint"]["user_agent"]
@@ -682,134 +713,117 @@ async fn randomizing_sets_a_reproducible_identity_that_the_profile_keeps() {
         .expect("the profile has a user agent now");
     assert!(user_agent.contains("Macintosh"), "{user_agent}");
 
-    let fetched = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/api/v1/profiles/{id}"))
-            .to_request(),
-    )
-    .await;
-    let fetched: Value = test::read_body_json(fetched).await;
+    let fetched = send(&router, get_req(&format!("/api/v1/profiles/{id}"))).await;
+    let fetched = read_body_json(fetched).await;
     assert_eq!(
         fetched["data"]["fingerprint"],
         body["data"]["profile"]["fingerprint"]
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn randomizing_with_no_body_picks_the_os_and_seed_itself() {
     let (state, id) = state_with_a_profile().await;
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(state);
 
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("/api/v1/profiles/{id}/randomize"))
-            .to_request(),
+    let response = send(
+        &router,
+        post_req(&format!("/api/v1/profiles/{id}/randomize")),
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(response).await;
+    let body = read_body_json(response).await;
     assert!(body["data"]["seed"].as_u64().unwrap() < 1 << 53);
     assert!(body["data"]["os"].is_string());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_randomized_fingerprint_can_be_sent_back_whole() {
     // The window edits a profile by posting its fingerprint back, so the
     // generated identity has to survive that round trip unchanged.
     let (state, id) = state_with_a_profile().await;
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
-    let randomized = test::call_service(
-        &app,
+    let router = routes(state);
+    let randomized = send(
+        &router,
         json_post(
             &format!("/api/v1/profiles/{id}/randomize"),
             r#"{"os":"Linux","seed":3}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
-    let randomized: Value = test::read_body_json(randomized).await;
+    let randomized = read_body_json(randomized).await;
     let fingerprint = randomized["data"]["profile"]["fingerprint"].clone();
 
-    let saved = test::call_service(
-        &app,
+    let saved = send(
+        &router,
         json_post(
             &format!("/api/v1/profiles/{id}"),
             &json!({ "fingerprint": fingerprint }).to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
 
     assert_eq!(saved.status(), StatusCode::OK);
-    let saved: Value = test::read_body_json(saved).await;
+    let saved = read_body_json(saved).await;
     assert_eq!(saved["data"]["fingerprint"], fingerprint);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn a_bad_randomize_request_is_a_400_and_an_unknown_profile_a_404() {
     let (state, id) = state_with_a_profile().await;
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(state);
     let uri = format!("/api/v1/profiles/{id}/randomize");
 
     for bad in [r#"{"os":"Plan9"}"#, r#"{"seed":-1}"#, "not json"] {
-        let response = test::call_service(&app, json_post(&uri, bad).to_request()).await;
+        let response = send(&router, json_post(&uri, bad)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
     }
-    let missing = test::call_service(
-        &app,
-        json_post("/api/v1/profiles/ghost/randomize", "{}").to_request(),
-    )
-    .await;
+    let missing = send(&router, json_post("/api/v1/profiles/ghost/randomize", "{}")).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn randomizing_needs_the_api_token_like_everything_else() {
     let state = test_state();
-    let app = guarded_app!(state);
-    let req = json_post("/api/v1/profiles/any/randomize", "{}")
-        .insert_header((header::HOST, "127.0.0.1:45001"))
-        .to_request();
+    let router = app(state);
+    let req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/v1/profiles/any/randomize")
+        .header(header::HOST, "127.0.0.1:45001")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
 
-    let res = test::call_service(&app, req).await;
+    let res = send(&router, req).await;
 
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn an_empty_profile_name_is_a_bad_request() {
-    let app = test::init_service(App::new().app_data(test_state()).configure(configure)).await;
+    let router = routes(test_state());
 
-    let response = test::call_service(
-        &app,
+    let response = send(
+        &router,
         json_post(
             "/api/v1/profiles",
             r#"{"name":"  ","container_url":"http://localhost:4444"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn script_runner_stop_aborts_registered_task_and_reports_count() {
     let state = test_state();
-    let app = test::init_service(App::new().app_data(state.clone()).configure(configure)).await;
+    let router = routes(Arc::clone(&state));
 
-    let empty_stop = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/script_runner/stop")
-            .to_request(),
-    )
-    .await;
+    let empty_stop = send(&router, post_req("/api/v1/script_runner/stop")).await;
     assert_eq!(empty_stop.status(), StatusCode::OK);
-    let empty_body: Value = test::read_body_json(empty_stop).await;
+    let empty_body = read_body_json(empty_stop).await;
     assert_eq!(empty_body["data"]["stopped"], false);
     assert_eq!(empty_body["data"]["cancelled_count"], 0);
 
@@ -819,20 +833,20 @@ async fn script_runner_stop_aborts_registered_task_and_reports_count() {
         .register_script_task("run-42".into(), tx, task.abort_handle())
         .await;
 
-    let stop_res = test::call_service(
-        &app,
-        json_post("/api/v1/script_runner/stop", r#"{"task_id":"run-42"}"#).to_request(),
+    let stop_res = send(
+        &router,
+        json_post("/api/v1/script_runner/stop", r#"{"task_id":"run-42"}"#),
     )
     .await;
     assert_eq!(stop_res.status(), StatusCode::OK);
-    let stop_body: Value = test::read_body_json(stop_res).await;
+    let stop_body = read_body_json(stop_res).await;
     assert_eq!(stop_body["data"]["stopped"], true);
     assert_eq!(stop_body["data"]["cancelled_count"], 1);
     assert!(*rx.borrow_and_update());
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn browser_cores_register_list_reject_traversal_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let cores_dir = dir.path().join("browser_cores");
@@ -846,64 +860,56 @@ async fn browser_cores_register_list_reject_traversal_and_delete() {
         std::fs::set_permissions(&bin, perms).unwrap();
     }
 
-    let state = web::Data::new(Arc::new(AppState::with_cores_dir(cores_dir.clone())));
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let state = Arc::new(AppState::with_cores_dir(cores_dir.clone()));
+    let router = routes(state);
 
-    let load_res = test::call_service(
-        &app,
+    let load_res = send(
+        &router,
         json_post(
             "/api/v1/load_browser_core",
             &json!({ "id": "local-chrome", "kind": "chrome", "path": bin }).to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(load_res.status(), StatusCode::OK);
-    let load_body: Value = test::read_body_json(load_res).await;
+    let load_body = read_body_json(load_res).await;
     assert_eq!(load_body["data"]["core"]["id"], "local-chrome");
     assert_eq!(load_body["data"]["core"]["source"], "managed");
 
-    let list_res = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/browser_cores")
-            .to_request(),
-    )
-    .await;
+    let list_res = send(&router, get_req("/api/v1/browser_cores")).await;
     assert_eq!(list_res.status(), StatusCode::OK);
-    let list_body: Value = test::read_body_json(list_res).await;
+    let list_body = read_body_json(list_res).await;
     let cores = list_body["data"]["cores"].as_array().unwrap();
     assert!(cores.iter().any(|c| c["id"] == "local-chrome"));
 
-    let bad_delete = test::call_service(
-        &app,
-        test::TestRequest::delete()
+    let bad_delete = send(
+        &router,
+        HttpRequest::builder()
+            .method(Method::DELETE)
             .uri("/api/v1/delete_browser_core")
-            .insert_header((header::CONTENT_TYPE, "application/json"))
-            .set_payload(r#"{"id":"../escape"}"#)
-            .to_request(),
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"id":"../escape"}"#))
+            .unwrap(),
     )
     .await;
     assert_eq!(bad_delete.status(), StatusCode::BAD_REQUEST);
 
-    let del_res = test::call_service(
-        &app,
-        test::TestRequest::delete()
-            .uri("/api/v1/delete_browser_core?id=local-chrome")
-            .to_request(),
+    let del_res = send(
+        &router,
+        delete_req("/api/v1/delete_browser_core?id=local-chrome"),
     )
     .await;
     assert_eq!(del_res.status(), StatusCode::OK);
     assert!(!cores_dir.join("local-chrome").exists());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn bookmarks_import_and_export_round_trip() {
     let (state, profile_id) = state_with_a_profile().await;
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(state);
 
-    let import_res = test::call_service(
-        &app,
+    let import_res = send(
+        &router,
         json_post(
             "/api/v1/bookmarks/import",
             &json!({
@@ -914,149 +920,134 @@ async fn bookmarks_import_and_export_round_trip() {
                 ]
             })
             .to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(import_res.status(), StatusCode::OK);
-    let import_body: Value = test::read_body_json(import_res).await;
+    let import_body = read_body_json(import_res).await;
     assert_eq!(import_body["data"]["imported"], 2);
 
-    let export_res = test::call_service(
-        &app,
+    let export_res = send(
+        &router,
         json_post(
             "/api/v1/bookmarks/export",
             &json!({ "profile_id": profile_id }).to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(export_res.status(), StatusCode::OK);
-    let export_body: Value = test::read_body_json(export_res).await;
+    let export_body = read_body_json(export_res).await;
     assert_eq!(
         export_body["data"]["bookmarks"].as_array().unwrap().len(),
         2
     );
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn workspaces_returns_seeded_default_and_persists_new_workspaces() {
-    let state = test_state();
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(test_state());
 
-    let create_res = test::call_service(
-        &app,
-        json_post("/api/v1/workspaces", r#"{"name":"Staging"}"#).to_request(),
+    let create_res = send(
+        &router,
+        json_post("/api/v1/workspaces", r#"{"name":"Staging"}"#),
     )
     .await;
     assert_eq!(create_res.status(), StatusCode::OK);
 
-    let list_res = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/workspaces")
-            .to_request(),
-    )
-    .await;
+    let list_res = send(&router, get_req("/api/v1/workspaces")).await;
     assert_eq!(list_res.status(), StatusCode::OK);
-    let body: Value = test::read_body_json(list_res).await;
+    let body = read_body_json(list_res).await;
     let workspace_list = body["data"]["workspaces"].as_array().unwrap();
     assert!(workspace_list.iter().any(|w| w["id"] == "default"));
     assert!(workspace_list.iter().any(|w| w["name"] == "Staging"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn auth_and_totp_endpoints_issue_real_tokens_and_verify_codes() {
-    let state = test_state();
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(test_state());
 
-    let signin_res = test::call_service(
-        &app,
+    let signin_res = send(
+        &router,
         json_post(
             "/api/v1/user/signin",
             r#"{"username":"alice","password":"hunter2-strong-password"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(signin_res.status(), StatusCode::OK);
-    let signin_body: Value = test::read_body_json(signin_res).await;
+    let signin_body = read_body_json(signin_res).await;
     let token = signin_body["data"]["token"].as_str().unwrap().to_owned();
     assert_ne!(token, "dummy-token");
     assert!(token.contains('.'));
 
-    let bad_pw = test::call_service(
-        &app,
+    let bad_pw = send(
+        &router,
         json_post(
             "/api/v1/user/signin",
             r#"{"username":"alice","password":"wrong-password"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(bad_pw.status(), StatusCode::UNAUTHORIZED);
 
-    let refresh_res = test::call_service(
-        &app,
+    let refresh_res = send(
+        &router,
         json_post(
             "/api/v1/user/refresh_token",
             &json!({ "token": token }).to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(refresh_res.status(), StatusCode::OK);
-    let refresh_body: Value = test::read_body_json(refresh_res).await;
+    let refresh_body = read_body_json(refresh_res).await;
     let refreshed_token = refresh_body["data"]["token"].as_str().unwrap();
     assert_ne!(refreshed_token, "dummy-token");
 
-    let bad_refresh = test::call_service(
-        &app,
-        json_post("/api/v1/user/refresh_token", r#"{"token":"forged.token"}"#).to_request(),
+    let bad_refresh = send(
+        &router,
+        json_post("/api/v1/user/refresh_token", r#"{"token":"forged.token"}"#),
     )
     .await;
     assert_eq!(bad_refresh.status(), StatusCode::UNAUTHORIZED);
 
-    let setup_res =
-        test::call_service(&app, json_post("/api/v1/2fa/setup", "{}").to_request()).await;
+    let setup_res = send(&router, json_post("/api/v1/2fa/setup", "{}")).await;
     assert_eq!(setup_res.status(), StatusCode::OK);
-    let setup_body: Value = test::read_body_json(setup_res).await;
+    let setup_body = read_body_json(setup_res).await;
     let secret_b32 = setup_body["data"]["secret"].as_str().unwrap();
     let otpauth_uri = setup_body["data"]["otpauth_uri"].as_str().unwrap();
     assert_ne!(secret_b32, "DUMMYSECRET");
     assert!(otpauth_uri.starts_with("otpauth://totp/"));
 
-    let wrong_enable = test::call_service(
-        &app,
-        json_post("/api/v1/2fa/enable", r#"{"code":"000000"}"#).to_request(),
+    let wrong_enable = send(
+        &router,
+        json_post("/api/v1/2fa/enable", r#"{"code":"000000"}"#),
     )
     .await;
     assert_eq!(wrong_enable.status(), StatusCode::UNAUTHORIZED);
 
     let secret = crate::auth::decode_base32(secret_b32).unwrap();
     let code = crate::auth::generate_totp_at(&secret, crate::auth::current_unix_secs().unwrap(), 6);
-    let enable_res = test::call_service(
-        &app,
-        json_post("/api/v1/2fa/enable", &json!({ "code": code }).to_string()).to_request(),
+    let enable_res = send(
+        &router,
+        json_post("/api/v1/2fa/enable", &json!({ "code": code }).to_string()),
     )
     .await;
     assert_eq!(enable_res.status(), StatusCode::OK);
-    let enable_body: Value = test::read_body_json(enable_res).await;
+    let enable_body = read_body_json(enable_res).await;
     assert_eq!(enable_body["data"]["enabled"], true);
 
-    let missing_totp_signin = test::call_service(
-        &app,
+    let missing_totp_signin = send(
+        &router,
         json_post(
             "/api/v1/user/signin",
             r#"{"username":"alice","password":"hunter2-strong-password"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(missing_totp_signin.status(), StatusCode::UNAUTHORIZED);
 
-    let valid_totp_signin = test::call_service(
-        &app,
+    let valid_totp_signin = send(
+        &router,
         json_post(
             "/api/v1/user/signin",
             &json!({
@@ -1065,48 +1056,44 @@ async fn auth_and_totp_endpoints_issue_real_tokens_and_verify_codes() {
                 "totp_code": code,
             })
             .to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(valid_totp_signin.status(), StatusCode::OK);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn multi_login_endpoint_rejects_invalid_target_url_and_empty_accounts() {
-    let state = test_state();
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(test_state());
 
-    let bad_url = test::call_service(
-        &app,
+    let bad_url = send(
+        &router,
         json_post(
             "/api/v1/multi_login/run",
             r#"{"target_url":"ftp://example.com","accounts":[{"name":"Alice"}]}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(bad_url.status(), StatusCode::BAD_REQUEST);
 
-    let no_accounts = test::call_service(
-        &app,
+    let no_accounts = send(
+        &router,
         json_post(
             "/api/v1/multi_login/run",
             r#"{"target_url":"https://example.com/login","accounts":[]}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(no_accounts.status(), StatusCode::BAD_REQUEST);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn profile_update_and_clone_accept_user_data_dir_referrer_rules_and_name() {
     let (state, id) = state_with_a_profile().await;
-    let app = test::init_service(App::new().app_data(state).configure(configure)).await;
+    let router = routes(state);
 
-    let updated = test::call_service(
-        &app,
+    let updated = send(
+        &router,
         json_post(
             &format!("/api/v1/profiles/{id}"),
             &json!({
@@ -1116,12 +1103,11 @@ async fn profile_update_and_clone_accept_user_data_dir_referrer_rules_and_name()
                 ]
             })
             .to_string(),
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(updated.status(), StatusCode::OK);
-    let updated_body: Value = test::read_body_json(updated).await;
+    let updated_body = read_body_json(updated).await;
     assert_eq!(
         updated_body["data"]["user_data_dir"],
         "/tmp/sbrs-test-profile"
@@ -1134,16 +1120,73 @@ async fn profile_update_and_clone_accept_user_data_dir_referrer_rules_and_name()
         1
     );
 
-    let cloned = test::call_service(
-        &app,
+    let cloned = send(
+        &router,
         json_post(
             &format!("/api/v1/profiles/{id}/clone"),
             r#"{"name":"Custom Copy"}"#,
-        )
-        .to_request(),
+        ),
     )
     .await;
     assert_eq!(cloned.status(), StatusCode::OK);
-    let clone_body: Value = test::read_body_json(cloned).await;
+    let clone_body = read_body_json(cloned).await;
     assert_eq!(clone_body["data"]["name"], "Custom Copy");
+}
+
+#[tokio::test]
+async fn profile_api_persists_validates_and_clears_browser_core_id_executable_path_and_browsers() {
+    let (state, id) = state_with_a_profile().await;
+    let router = routes(state);
+
+    let updated = send(
+        &router,
+        json_post(
+            &format!("/api/v1/profiles/{id}"),
+            &json!({
+                "browser": "vivaldi",
+                "browser_core_id": "managed-vivaldi",
+                "executable_path": "/opt/vivaldi/vivaldi",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let body = read_body_json(updated).await;
+    assert_eq!(body["data"]["browser"], "Vivaldi");
+    assert_eq!(body["data"]["browser_core_id"], "managed-vivaldi");
+    assert_eq!(body["data"]["executable_path"], "/opt/vivaldi/vivaldi");
+
+    let bad_core = send(
+        &router,
+        json_post(
+            &format!("/api/v1/profiles/{id}"),
+            r#"{"browser_core_id":"../escape"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(bad_core.status(), StatusCode::BAD_REQUEST);
+
+    let bad_browser = send(
+        &router,
+        json_post(
+            &format!("/api/v1/profiles/{id}"),
+            r#"{"browser":"unknown-browser"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(bad_browser.status(), StatusCode::BAD_REQUEST);
+
+    let cleared = send(
+        &router,
+        json_post(
+            &format!("/api/v1/profiles/{id}"),
+            r#"{"browser_core_id":null,"executable_path":null}"#,
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let cleared_body = read_body_json(cleared).await;
+    assert!(cleared_body["data"].get("browser_core_id").is_none());
+    assert!(cleared_body["data"].get("executable_path").is_none());
 }

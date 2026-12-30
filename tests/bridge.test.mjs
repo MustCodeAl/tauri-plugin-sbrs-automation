@@ -513,6 +513,60 @@ test('element references reuse ids in O(1), report stale when detached, and no s
   await refused(page.run('click', { id: 'e999-unknown' }), 'no such element');
   button.isConnected = false;
   await refused(page.run('click', { id: firstId }), 'stale element reference');
+  // The stale key was evicted on failure, so a second lookup reports unknown and re-attaching issues a new id.
+  await refused(page.run('click', { id: firstId }), 'no such element');
+  button.isConnected = true;
+  const reattachedId = await page.ref(button);
+  assert.notEqual(reattachedId, firstId);
+});
+
+test('wrap detects cycles with javascript error, honors toJSON, and serializes Map and Set', async () => {
+  const page = new Page();
+  const button = page.add('button', { id: 'btn' });
+  const buttonId = await page.ref(button);
+
+  // Shared non-cyclic references (DAG) serialize cleanly.
+  const dag = await page.run('script', {
+    script: 'const shared = { ok: 1 }; return { a: shared, b: shared };',
+    args: [],
+    isAsync: false,
+  });
+  assert.deepEqual(dag, { a: { ok: 1 }, b: { ok: 1 } });
+
+  // Cyclic object, array, Map, Set, window, and self-returning toJSON throw W3C javascript error.
+  for (const body of [
+    'const o = {}; o.self = o; return o;',
+    'const a = []; a.push(a); return a;',
+    'const m = new Map(); m.set("self", m); return m;',
+    'const s = new Set(); s.add(s); return s;',
+    'return window;',
+    'return { toJSON() { return this; } };',
+  ]) {
+    await refused(page.run('script', { script: body, args: [], isAsync: false }), 'javascript error');
+  }
+
+  // toJSON() on Date and custom objects (including nested element refs).
+  page.window.btn = button;
+  const jsonResult = await page.run('script', {
+    script: 'return { when: new Date("2026-12-28T00:00:00.000Z"), custom: { toJSON() { return { el: this.btn, tag: "ok" }; }, btn: this.btn } };',
+    args: [],
+    isAsync: false,
+  });
+  assert.deepEqual(jsonResult, {
+    when: '2026-12-28T00:00:00.000Z',
+    custom: { el: { [KEY]: buttonId }, tag: 'ok' },
+  });
+
+  // Map and Set serialize entries/items including wrapped elements.
+  const collections = await page.run('script', {
+    script: 'return { set: new Set([1, this.btn]), map: new Map([["k", this.btn], [2, "two"]]) };',
+    args: [],
+    isAsync: false,
+  });
+  assert.deepEqual(collections, {
+    set: [1, { [KEY]: buttonId }],
+    map: [['k', { [KEY]: buttonId }], [2, 'two']],
+  });
 });
 
 test('single-element find uses fast paths for tag name, link text, and xpath', async () => {

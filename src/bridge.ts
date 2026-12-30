@@ -19,14 +19,8 @@
   type View = Window & typeof globalThis;
   // An element, with the members only some kinds have.
   type El = HTMLElement & {
-    disabled?: boolean;
-    checked?: boolean;
-    selected?: boolean;
-    value?: string;
-    readOnly?: boolean;
-    href?: string;
-    type?: string;
-    form?: HTMLFormElement | null;
+    disabled?: boolean; checked?: boolean; selected?: boolean; value?: string;
+    readOnly?: boolean; href?: string; type?: string; form?: HTMLFormElement | null;
   };
   type Obj = Record<string, unknown>;
   type BridgeError = Error & { code?: string };
@@ -36,13 +30,7 @@
   type Rect = { x: number; y: number; width: number; height: number };
   type Answer = { accept: boolean; text: string | null };
   type Dialog = { type: string; text: string; accepted: boolean };
-  type Pointer = {
-    x: number;
-    y: number;
-    over: El | null;
-    buttons: Set<number>;
-    down: { button: number; target: El; count: number } | null;
-  };
+  type Pointer = { x: number; y: number; over: El | null; buttons: Set<number>; down: { button: number; target: El; count: number } | null };
   type Press = { button: number; target: El; time: number; count: number };
   type Origin = 'viewport' | 'pointer' | { element: string };
 
@@ -94,10 +82,12 @@
   // against this page's classes is false: test the shape instead.
   const isElement = (value: unknown): value is El => value !== null && typeof value === 'object'
     && (value as Obj).nodeType === 1 && typeof (value as Obj).tagName === 'string';
+  const tagOf = (value: unknown): string => Object.prototype.toString.call(value);
   const isList = (value: unknown): boolean => Array.isArray(value)
-    || ['[object NodeList]', '[object HTMLCollection]'].includes(Object.prototype.toString.call(value));
-  const isWindow = (value: unknown): boolean => value !== null && typeof value === 'object'
-    && (value as Obj).window === value;
+    || ['[object NodeList]', '[object HTMLCollection]'].includes(tagOf(value));
+  const isMap = (value: unknown): value is Map<unknown, unknown> => value instanceof Map || tagOf(value) === '[object Map]';
+  const isSet = (value: unknown): value is Set<unknown> => value instanceof Set || tagOf(value) === '[object Set]';
+  const isWindow = (value: unknown): boolean => value !== null && typeof value === 'object' && (value as Obj).window === value;
   // The window of an element: a frame's, or this page's.
   const viewOf = (element: Element): View => (element.ownerDocument?.defaultView || window) as View;
   const ref = (element: El): string => {
@@ -113,19 +103,30 @@
     if (!entry) fail('no such element', `no element ${id} in this page`);
     const element = hasWeakRef ? (entry as WeakRef<El>).deref() : (entry as El);
     if (!element || !element.isConnected) {
+      elements.delete(id);
+      if (element) elementIds.delete(element);
       fail('stale element reference', `element ${id} is no longer in the page`);
     }
     return element;
   };
-  const wrap = (value: unknown): unknown => {
+  const wrap = (value: unknown, seen: WeakSet<object> = new WeakSet()): unknown => {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== 'object') return value;
     if (isElement(value)) return { [KEY]: ref(value) };
-    if (isList(value)) return Array.from(value as ArrayLike<unknown>, wrap);
-    if (value && typeof value === 'object' && !isWindow(value)) {
+    if (isWindow(value) || seen.has(value)) fail('javascript error', 'cyclic object value');
+    seen.add(value);
+    try {
+      const toJson = Reflect.get(value, 'toJSON');
+      if (typeof toJson === 'function') return wrap((toJson as () => unknown).call(value), seen);
+      if (isList(value)) return Array.from(value as ArrayLike<unknown>, (item) => wrap(item, seen));
+      if (isSet(value)) return Array.from(value, (item) => wrap(item, seen));
+      if (isMap(value)) return Array.from(value.entries(), ([k, v]) => [wrap(k, seen), wrap(v, seen)]);
       const out: Obj = {};
-      for (const key of Object.keys(value)) out[key] = wrap((value as Obj)[key]);
+      for (const key of Object.keys(value)) out[key] = wrap((value as Obj)[key], seen);
       return out;
+    } finally {
+      seen.delete(value);
     }
-    return value === undefined ? null : value;
   };
   const unwrap = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(unwrap);
@@ -381,18 +382,9 @@
     const view = viewOf(target);
     const bubbles = !NOT_BUBBLING.has(type);
     const init = {
-      bubbles,
-      cancelable: bubbles,
-      composed: true,
-      view,
-      clientX: pointer.x,
-      clientY: pointer.y,
-      screenX: pointer.x,
-      screenY: pointer.y,
-      button: 0,
-      buttons: buttonMask(pointer.buttons),
-      ...modifiers(),
-      ...extra,
+      bubbles, cancelable: bubbles, composed: true, view,
+      clientX: pointer.x, clientY: pointer.y, screenX: pointer.x, screenY: pointer.y,
+      button: 0, buttons: buttonMask(pointer.buttons), ...modifiers(), ...extra,
     } as PointerEventInit;
     if (type.startsWith('pointer') && view.PointerEvent) {
       return target.dispatchEvent(new view.PointerEvent(type, {

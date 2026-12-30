@@ -1,0 +1,84 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "schedule": [
+    "before 6am on Monday"
+  ],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "enabledManagers": [
+    "bun",
+    "cargo",
+    "gitlabci",
+    "gitlabci-include",
+    "mise"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on Monday"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "Group non-major Cargo updates into one weekly MR",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "cargo minor and patch dependencies"
+    },
+    {
+      "description": "Keep internal git-pinned seleniumbase-rs crates updated manually with release verification",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "seleniumbase-rs",
+        "seleniumbase-rs-stealth"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group non-major Bun and TypeScript updates",
+      "matchManagers": [
+        "bun"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "bun minor and patch dependencies"
+    },
+    {
+      "description": "Group Rust toolchain updates across mise and CI",
+      "matchPackageNames": [
+        "rust"
+      ],
+      "groupName": "rust toolchain"
+    },
+    {
+      "description": "Group mise tool updates",
+      "matchManagers": [
+        "mise"
+      ],
+      "groupName": "mise tools"
+    },
+    {
+      "description": "Group GitLab CI updates",
+      "matchManagers": [
+        "gitlabci",
+        "gitlabci-include"
+      ],
+      "groupName": "ci workflows and templates"
+    }
+  ]
+}

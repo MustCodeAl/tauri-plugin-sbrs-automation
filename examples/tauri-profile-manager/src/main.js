@@ -390,6 +390,8 @@ function openProfileDialog(profile) {
   $("#container-url").value = isEdit ? profile.container_url : "";
   syncEngineFields();
   $("#profile-browser").value = isEdit ? (profile.browser || "Chrome") : "Chrome";
+  $("#browser-core-id").value = isEdit ? (profile.browser_core_id || "") : "";
+  $("#executable-path").value = isEdit ? (profile.executable_path || "") : "";
   $("#profile-mode").value = isEdit ? (profile.mode || "WebDriver") : "WebDriver";
   $("#user-agent").value = isEdit ? (profile.user_agent || "") : "";
   $("#proxy").value = isEdit ? (profile.proxy || "") : "";
@@ -409,15 +411,13 @@ function openProfileDialog(profile) {
   profileDialog.showModal();
 }
 
-// A Pure CDP profile starts Chrome itself, so the fields that describe a
-// WebDriver server do not apply to it.
+// A Pure CDP profile launches a Chromium browser directly, so only the fields
+// that describe a WebDriver server are disabled for it.
 function syncEngineFields() {
   const webdriver = $("#profile-engine").value === "WebDriver";
   $("#container-url").required = webdriver;
   $("#container-url").disabled = !webdriver;
-  $("#profile-browser").disabled = !webdriver;
   $("#profile-mode").disabled = !webdriver;
-  $("#user-data-dir").disabled = webdriver;
 }
 
 async function submitProfileDialog(e) {
@@ -428,6 +428,8 @@ async function submitProfileDialog(e) {
   };
   const selectedTags = [...document.querySelectorAll("#profile-tags input:checked")].map((i) => i.value);
   const id = $("#profile-id").value;
+  const browserCoreId = $("#browser-core-id").value.trim();
+  const executablePath = $("#executable-path").value.trim();
   const userDataDir = $("#user-data-dir").value.trim();
   const rulesRaw = $("#referrer-rules").value.trim();
   let referrerRules;
@@ -458,6 +460,10 @@ async function submitProfileDialog(e) {
     folder_id: $("#profile-folder").value,
     tags: selectedTags,
   };
+  if (browserCoreId) body.browser_core_id = browserCoreId;
+  else if (id) body.browser_core_id = null;
+  if (executablePath) body.executable_path = executablePath;
+  else if (id) body.executable_path = null;
   if (userDataDir) body.user_data_dir = userDataDir;
   else if (id) body.user_data_dir = null;
   if (referrerRules) body.referrer_rules = referrerRules;
@@ -1149,6 +1155,13 @@ async function refreshBrowserCores() {
   try {
     const data = await api("/api/v1/browser_cores");
     const cores = data?.cores || [];
+    const datalist = $("#browser-core-options");
+    if (datalist) {
+      datalist.textContent = "";
+      for (const core of cores) {
+        datalist.appendChild(el("option", { attrs: { value: core.id }, text: `${core.kind} (${core.source})` }));
+      }
+    }
     if (cores.length === 0) {
       list.appendChild(el("li", { className: "muted", text: "No browser cores found." }));
       return;

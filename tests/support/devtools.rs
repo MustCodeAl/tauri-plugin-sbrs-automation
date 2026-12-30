@@ -2,8 +2,6 @@
 //! for the tests of `GET /<token>/cdp`. Every server runs on a thread of its
 //! own for the rest of the process and answers each connection once.
 
-#![allow(dead_code)]
-
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::thread;
@@ -11,9 +9,9 @@ use std::thread;
 /// A loopback port nothing listens on at this moment.
 pub fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
+        .expect("bind ephemeral loopback listener")
         .local_addr()
-        .unwrap()
+        .expect("read loopback listener address")
         .port()
 }
 
@@ -44,71 +42,28 @@ fn read_head(stream: &mut TcpStream) {
     }
 }
 
-/// Answers each connection on `listener` with `reply(port)`, then closes it
-/// (or keeps it open when `keep_open`). Returns the port.
-fn spawn(
-    listener: TcpListener,
-    reply: impl Fn(u16) -> String + Send + 'static,
-    keep_open: bool,
-) -> u16 {
-    let port = listener.local_addr().unwrap().port();
+/// Serves `reply(bound_port)` on `127.0.0.1:port` (`0` picks a free port),
+/// closing each connection after sending the reply. Returns the bound port.
+pub fn serve_on(port: u16, reply: impl Fn(u16) -> String + Send + 'static) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .expect("bind mock devtools loopback listener");
+    let bound_port = listener
+        .local_addr()
+        .expect("read mock devtools listener address")
+        .port();
     thread::spawn(move || {
-        let mut held = Vec::new();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             read_head(&mut stream);
-            if let Err(error) = stream.write_all(reply(port).as_bytes()) {
+            if let Err(error) = stream.write_all(reply(bound_port).as_bytes()) {
                 eprintln!("mock devtools server write failed: {error}");
             }
-            if keep_open {
-                held.push(stream);
-            }
         }
     });
-    port
+    bound_port
 }
 
-/// Serves `reply(port)` as the whole answer on a free port.
-pub fn serve_raw(reply: impl Fn(u16) -> String + Send + 'static) -> u16 {
-    spawn(
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
-        reply,
-        false,
-    )
-}
-
-/// Serves the `/json/version` of a Chromium on a free port.
-pub fn serve_devtools() -> u16 {
-    serve_raw(|port| http("HTTP/1.1 200 OK", &version_body(port)))
-}
-
-/// Serves the `/json/version` of a Chromium on `port`, which must be free.
+/// Serves the `/json/version` of a Chromium on `port` (`0` picks a free port).
 pub fn serve_devtools_on(port: u16) -> u16 {
-    spawn(
-        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap(),
-        |port| http("HTTP/1.1 200 OK", &version_body(port)),
-        false,
-    )
-}
-
-/// Like `serve_devtools`, but the connection stays open after the answer.
-pub fn serve_devtools_keeping_the_connection() -> u16 {
-    spawn(
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
-        |port| http("HTTP/1.1 200 OK", &version_body(port)),
-        true,
-    )
-}
-
-/// Accepts connections and never answers.
-pub fn serve_silence() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming().flatten() {
-            held.push(stream);
-        }
-    });
-    port
+    serve_on(port, |bound| http("HTTP/1.1 200 OK", &version_body(bound)))
 }

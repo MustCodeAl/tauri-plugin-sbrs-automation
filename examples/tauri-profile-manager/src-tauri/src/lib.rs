@@ -1,4 +1,3 @@
-use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,6 +10,7 @@ mod api;
 mod app_window;
 mod auth;
 mod browser_cores;
+mod error;
 mod models;
 mod multi_login;
 mod passphrase;
@@ -27,93 +27,12 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-use app_window::{AppWindowError, ProfileWindow};
-use models::{
-    NewProfile, Profile, ProfileValidationError, RandomizeRequest, Randomized, SessionInfo,
-    StorageStatus,
-};
-use seleniumbase_rs::SeleniumBaseError;
+use app_window::ProfileWindow;
+use error::AppError;
+use models::{NewProfile, Profile, RandomizeRequest, Randomized, SessionInfo, StorageStatus};
 use seleniumbase_rs_stealth::identity::OsType;
-use session::{LaunchError, Session, SessionError};
-use store::{AppState, PersistError, next_api_port};
-
-#[derive(Debug)]
-struct CommandError {
-    message: String,
-    source: Option<Box<dyn std::error::Error + Send + Sync>>,
-}
-
-impl fmt::Display for CommandError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for CommandError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source
-            .as_deref()
-            .map(|error| error as &(dyn std::error::Error + 'static))
-    }
-}
-
-impl serde::Serialize for CommandError {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.message)
-    }
-}
-
-impl CommandError {
-    fn msg(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            source: None,
-        }
-    }
-
-    fn from_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self {
-            message: source.to_string(),
-            source: Some(Box::new(source)),
-        }
-    }
-}
-
-impl From<PersistError> for CommandError {
-    fn from(error: PersistError) -> Self {
-        Self::from_source(error)
-    }
-}
-
-impl From<LaunchError> for CommandError {
-    fn from(error: LaunchError) -> Self {
-        Self::from_source(error)
-    }
-}
-
-impl From<SessionError> for CommandError {
-    fn from(error: SessionError) -> Self {
-        Self::from_source(error)
-    }
-}
-
-impl From<AppWindowError> for CommandError {
-    fn from(error: AppWindowError) -> Self {
-        Self::from_source(error)
-    }
-}
-
-impl From<SeleniumBaseError> for CommandError {
-    fn from(error: SeleniumBaseError) -> Self {
-        Self::from_source(error)
-    }
-}
-
-impl From<ProfileValidationError> for CommandError {
-    fn from(error: ProfileValidationError) -> Self {
-        Self::from_source(error)
-    }
-}
+use session::Session;
+use store::{AppState, next_api_port};
 
 /// Whether the profile vault opened, for the window to explain when it did not.
 #[command]
@@ -122,7 +41,7 @@ fn storage_status(state: State<'_, Arc<AppState>>) -> StorageStatus {
 }
 
 #[command]
-async fn list_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<Profile>, CommandError> {
+async fn list_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<Profile>, AppError> {
     state.ensure_storage()?;
     let profiles = state.profiles.lock().await.clone();
     info!(count = profiles.len(), "listed profiles");
@@ -133,7 +52,7 @@ async fn list_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<Profile>, 
 async fn create_profile(
     state: State<'_, Arc<AppState>>,
     new: NewProfile,
-) -> Result<Profile, CommandError> {
+) -> Result<Profile, AppError> {
     let profile = Profile::from_new(uuid::Uuid::new_v4().to_string(), new)?;
     state.add_profile(profile.clone()).await?;
     info!(profile_id = %profile.id, name = %profile.name, "created profile");
@@ -141,7 +60,7 @@ async fn create_profile(
 }
 
 #[command]
-async fn delete_profile(state: State<'_, Arc<AppState>>, id: String) -> Result<(), CommandError> {
+async fn delete_profile(state: State<'_, Arc<AppState>>, id: String) -> Result<(), AppError> {
     state.delete_profile(&id).await?;
     info!(profile_id = %id, "deleted profile");
     Ok(())
@@ -155,11 +74,11 @@ async fn randomize_fingerprint(
     id: String,
     os: Option<OsType>,
     seed: Option<u64>,
-) -> Result<Randomized, CommandError> {
+) -> Result<Randomized, AppError> {
     let randomized = state
         .randomize_fingerprint(&id, RandomizeRequest { os, seed })
         .await?
-        .ok_or_else(|| CommandError::msg("Profile not found"))?;
+        .ok_or_else(|| AppError::msg("Profile not found"))?;
     info!(profile_id = %id, os = ?randomized.os, "randomized fingerprint");
     Ok(randomized)
 }
@@ -169,21 +88,25 @@ async fn launch_profile(
     state: State<'_, Arc<AppState>>,
     id: String,
     start_url: Option<String>,
-) -> Result<SessionInfo, CommandError> {
+) -> Result<SessionInfo, AppError> {
     let profile = {
         let profiles = state.profiles.lock().await;
         profiles
             .iter()
             .find(|p| p.id == id)
             .cloned()
-            .ok_or_else(|| CommandError::msg("Profile not found"))?
+            .ok_or_else(|| AppError::msg("Profile not found"))?
     };
 
-    let session = Session::launch(&profile, start_url.as_deref())
-        .await
-        .inspect_err(
-            |e| tracing::warn!(profile_id = %id, error = %e, "could not launch the profile"),
-        )?;
+    let session = Session::launch_with_cores_dir(
+        &profile,
+        start_url.as_deref(),
+        state.browser_cores_dir.as_deref(),
+    )
+    .await
+    .inspect_err(
+        |e| tracing::warn!(profile_id = %id, error = %e, "could not launch the profile"),
+    )?;
 
     let session_id = store::make_session_id();
     let info = SessionInfo {
@@ -221,7 +144,7 @@ async fn open_profile_window<R: Runtime>(
     state: State<'_, Arc<AppState>>,
     id: String,
     url: Option<String>,
-) -> Result<(), CommandError>
+) -> Result<(), AppError>
 where
     R::WebviewDispatcher: AsCefWebviewDispatcher,
 {
@@ -232,7 +155,7 @@ where
         .iter()
         .find(|p| p.id == id)
         .cloned()
-        .ok_or_else(|| CommandError::msg("Profile not found"))?;
+        .ok_or_else(|| AppError::msg("Profile not found"))?;
     // A profile with no fingerprint gets one drawn for this machine's
     // system and saved first, as `Randomize` does, so the window never shows
     // the real browser and the profile keeps the same identity next time.
@@ -249,7 +172,7 @@ where
                 },
             )
             .await?
-            .ok_or_else(|| CommandError::msg("Profile not found"))?;
+            .ok_or_else(|| AppError::msg("Profile not found"))?;
         info!(profile_id = %id, os = ?randomized.os, "drew a fingerprint for the app window");
         randomized.profile
     };
@@ -265,7 +188,7 @@ where
 }
 
 #[command]
-async fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<SessionInfo>, CommandError> {
+async fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<SessionInfo>, AppError> {
     Ok(state.session_info.lock().await.values().cloned().collect())
 }
 
@@ -274,24 +197,24 @@ async fn navigate_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     url: String,
-) -> Result<(), CommandError> {
+) -> Result<(), AppError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
-        .ok_or_else(|| CommandError::msg("Session not found"))?;
-    Ok(session.open(&url).await?)
+        .ok_or_else(|| AppError::msg("Session not found"))?;
+    session.open(&url).await
 }
 
 #[command]
 async fn take_screenshot(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Result<PathBuf, CommandError> {
+) -> Result<PathBuf, AppError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
-        .ok_or_else(|| CommandError::msg("Session not found"))?;
-    Ok(session.screenshot().await?)
+        .ok_or_else(|| AppError::msg("Session not found"))?;
+    session.screenshot().await
 }
 
 #[command]
@@ -301,34 +224,34 @@ async fn set_session_geolocation(
     latitude: f64,
     longitude: f64,
     accuracy: Option<f64>,
-) -> Result<(), CommandError> {
+) -> Result<(), AppError> {
     let mut sessions = state.sessions.lock().await;
     let session = sessions
         .get_mut(&session_id)
-        .ok_or_else(|| CommandError::msg("Session not found"))?;
-    Ok(session
+        .ok_or_else(|| AppError::msg("Session not found"))?;
+    session
         .set_geolocation(
             latitude,
             longitude,
             accuracy.unwrap_or(models::DEFAULT_GEOLOCATION_ACCURACY_METERS),
         )
-        .await?)
+        .await
 }
 
 #[command]
 async fn close_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Result<(), CommandError> {
+) -> Result<(), AppError> {
     if !state.close_session(&session_id).await? {
-        return Err(CommandError::msg("Session not found"));
+        return Err(AppError::msg("Session not found"));
     }
     info!(session_id = %session_id, "closed session");
     Ok(())
 }
 
 #[command]
-async fn api_base() -> Result<String, CommandError> {
+async fn api_base() -> Result<String, AppError> {
     Ok(format!("http://127.0.0.1:{}", next_api_port()))
 }
 
@@ -340,8 +263,8 @@ async fn control_profile_window<R: Runtime>(
     windows: State<'_, app_window::OpenWindows>,
     action: Option<app_window::PageAction>,
     address: Option<String>,
-) -> Result<(), CommandError> {
-    Ok(app_window::control(&windows, webview.label(), action, address.as_deref()).await?)
+) -> Result<(), AppError> {
+    app_window::control(&windows, webview.label(), action, address.as_deref()).await
 }
 
 /// Hands this run's API token to the app window.
@@ -350,13 +273,14 @@ async fn control_profile_window<R: Runtime>(
 /// app's own frontend. A web page can send requests to the loopback API but
 /// has no way to obtain the token they must carry.
 #[command]
-async fn api_token(state: State<'_, Arc<AppState>>) -> Result<String, CommandError> {
+async fn api_token(state: State<'_, Arc<AppState>>) -> Result<String, AppError> {
     Ok(state.api_token.clone())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
+    seleniumbase_rs::install_tls_provider();
 
     let builder = tauri::Builder::default()
         // Tauri 3 runs no runtime unless the app names one; without this the
@@ -368,7 +292,7 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_sbrs_automation::init());
 
-    builder
+    if let Err(error) = builder
         .setup(|app| {
             // Open the vault before anything can ask for a profile. This takes
             // a fraction of a second, because deriving the key is meant to be
@@ -378,16 +302,12 @@ pub fn run() {
             let state = Arc::new(AppState::from_opened(opened));
             app.manage(state.clone());
 
-            std::thread::spawn(move || {
-                actix_web::rt::System::new().block_on(async move {
-                    let addr = std::net::SocketAddr::from((
-                        std::net::Ipv4Addr::LOCALHOST,
-                        next_api_port(),
-                    ));
-                    if let Err(error) = api::start_server(state, addr).await {
-                        error!(error = %error, "external profile API server stopped");
-                    }
-                });
+            tauri::async_runtime::spawn(async move {
+                let addr =
+                    std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, next_api_port()));
+                if let Err(error) = api::start_server(state, addr).await {
+                    error!(error = %error, "external profile API server stopped");
+                }
             });
             Ok(())
         })
@@ -409,5 +329,8 @@ pub fn run() {
             api_token,
         ])
         .run(generate_context!())
-        .expect("error while running tauri application");
+    {
+        error!(error = %error, "error while running tauri application");
+        std::process::exit(1);
+    }
 }

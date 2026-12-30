@@ -40,12 +40,12 @@ pub fn take<R: Runtime>(
     window: &WebviewWindow<R>,
     area: Option<ViewportRect>,
 ) -> Result<String, WebDriverError> {
-    let (sender, answer) = mpsc::channel::<RawSnapshot>();
+    let (sender, answer) = mpsc::sync_channel::<RawSnapshot>(1);
     let target = window.clone();
     window
         .run_on_main_thread(move || {
             if let Err(error) = start(&target, area, sender.clone())
-                && sender.send(Err(error)).is_err()
+                && sender.try_send(Err(error)).is_err()
             {
                 // The caller may have already timed out.
             }
@@ -63,7 +63,7 @@ pub fn take<R: Runtime>(
 fn start<R: Runtime>(
     window: &WebviewWindow<R>,
     area: Option<ViewportRect>,
-    sender: mpsc::Sender<RawSnapshot>,
+    sender: mpsc::SyncSender<RawSnapshot>,
 ) -> Result<(), WebDriverError> {
     let main_thread = MainThreadMarker::new().ok_or_else(|| failed("not on the main thread"))?;
     let content = window
@@ -97,7 +97,7 @@ fn start<R: Runtime>(
                 |error| format!("WebKit gave no snapshot: {}", error.localizedDescription()),
             ))),
         };
-        if sender.send(tiff).is_err() {
+        if sender.try_send(tiff).is_err() {
             // The caller may have already timed out.
         }
     });

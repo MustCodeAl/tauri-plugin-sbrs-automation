@@ -48,7 +48,7 @@ fn discovery_says_off_when_the_launch_settings_enabled_no_port() {
 
 #[test]
 fn discovery_advertises_the_port_only_while_a_debugger_answers_there() {
-    let port = devtools::serve_devtools();
+    let port = devtools::serve_devtools_on(0);
     let driver = Driver::builder(Null, "cdp-test").cdp_port(port).build();
     assert_eq!(
         driver.handle("GET", "/cdp-test/cdp", None, b"").body,
@@ -70,7 +70,9 @@ fn discovery_advertises_the_port_only_while_a_debugger_answers_there() {
 
 #[test]
 fn discovery_does_not_follow_a_listener_that_is_not_chromium() {
-    let port = devtools::serve_raw(|_| devtools::http("HTTP/1.1 200 OK", r#"{"status":"ok"}"#));
+    let port = devtools::serve_on(0, |_| {
+        devtools::http("HTTP/1.1 200 OK", r#"{"status":"ok"}"#)
+    });
     let driver = Driver::builder(Null, "cdp-test").cdp_port(port).build();
     let reply = driver.handle("GET", "/cdp-test/cdp", None, b"");
     assert_eq!(reply.status, 200);

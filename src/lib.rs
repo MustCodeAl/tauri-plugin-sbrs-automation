@@ -72,6 +72,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             let bridge = TauriBridge {
                 app: app.clone(),
                 pending,
+                active_window: Mutex::new(None),
             };
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, settings.port));
             // A port in use is reported, not fatal: the app keeps running.
@@ -96,11 +97,28 @@ struct Settings {
     token: String,
 }
 
+/// Whether the crate was compiled with debug assertions enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildProfile {
+    Debug,
+    Release,
+}
+
+impl BuildProfile {
+    const fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Debug
+        } else {
+            Self::Release
+        }
+    }
+}
+
 impl Settings {
     fn automation_enabled() -> bool {
         automation_gate(
             std::env::var_os("SBRS_AUTOMATION").as_deref(),
-            cfg!(debug_assertions),
+            BuildProfile::current(),
         )
     }
 
@@ -117,13 +135,13 @@ impl Settings {
 }
 
 /// Whether automation is on, given the value of `SBRS_AUTOMATION` (`None`
-/// when unset) and whether this is a debug build. Unset follows the build
+/// when unset) and the active [`BuildProfile`]. Unset follows the build
 /// (on in debug builds only); `1`, `true` and `on` turn it on, in any case;
 /// every other value turns it off.
-fn automation_gate(value: Option<&std::ffi::OsStr>, debug_build: bool) -> bool {
+fn automation_gate(value: Option<&std::ffi::OsStr>, profile: BuildProfile) -> bool {
     // Fail closed: a value that is set turns automation on only when it says
     // so. A typo (`ture`), an empty value or text that is not UTF-8 is off.
-    value.map_or(debug_build, |value| {
+    value.map_or(profile == BuildProfile::Debug, |value| {
         value.to_str().is_some_and(|value| {
             ["1", "true", "on"]
                 .iter()
@@ -151,11 +169,18 @@ fn random_token() -> String {
         .collect()
 }
 
+/// Outcome reported by the injected page bridge for one pending call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyOutcome {
+    Ok,
+    Err,
+}
+
 /// The operations waiting for the page's answer.
 #[derive(Default)]
 struct Pending {
     next: AtomicU64,
-    waiting: Mutex<HashMap<u64, mpsc::Sender<Result<Value, WebDriverError>>>>,
+    waiting: Mutex<HashMap<u64, mpsc::SyncSender<Result<Value, WebDriverError>>>>,
 }
 
 /// Locks `mutex`, recovering if a handler panicked so subsequent WebDriver calls keep working.
@@ -168,10 +193,10 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, 
 }
 
 impl Pending {
-    fn finish(&self, id: u64, ok: bool, value: Value) {
+    fn finish(&self, id: u64, outcome: ReplyOutcome, value: Value) {
         let sender = lock_unpoisoned(&self.waiting).remove(&id);
         if let Some(sender) = sender {
-            let result = if ok {
+            let result = if outcome == ReplyOutcome::Ok {
                 Ok(value)
             } else {
                 let field = |key: &str| {
@@ -204,22 +229,84 @@ impl Pending {
 
 /// The page's answer to one operation, sent by `bridge.js`.
 #[tauri::command]
-fn reply(pending: State<'_, Arc<Pending>>, id: u64, ok: bool, value: Value) {
-    pending.finish(id, ok, value);
+fn reply(pending: State<'_, Arc<Pending>>, id: u64, ok: Value, value: Value) {
+    let outcome = if ok.as_bool().unwrap_or(false) {
+        ReplyOutcome::Ok
+    } else {
+        ReplyOutcome::Err
+    };
+    pending.finish(id, outcome, value);
 }
 
-/// Runs operations in the app's `main` window (or its only one).
+/// Builds the JavaScript snippet that invokes `window.__sbrs.run` or immediately
+/// replies with a `no such window` error when the automation bridge is not ready.
+fn eval_script(id: u64, op: &str, args: &Value) -> String {
+    // Both values are JSON literals, so they are valid JavaScript as they are.
+    let op_json = Value::from(op);
+    format!(
+        "if (window.__sbrs) {{ window.__sbrs.run({id}, {op_json}, {args}); }}          else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{              window.__TAURI_INTERNALS__.invoke('plugin:sbrs-automation|reply', {{                  id: {id},                  ok: false,                  value: {{ error: 'no such window', message: 'bridge not ready in webview' }}              }});          }}"
+    )
+}
+
+/// Chooses the active window label from deterministic sorted `handles`.
+fn select_window_handle(
+    handles: &[String],
+    active: Option<&str>,
+) -> Result<String, WebDriverError> {
+    if let Some(label) = active {
+        return if handles.iter().any(|open| open.as_str() == label) {
+            Ok(label.to_owned())
+        } else {
+            Err(WebDriverError::new(
+                "no such window",
+                format!("window `{label}` is no longer open"),
+            ))
+        };
+    }
+    if handles.iter().any(|open| open.as_str() == "main") {
+        Ok("main".to_owned())
+    } else {
+        handles
+            .first()
+            .cloned()
+            .ok_or_else(|| WebDriverError::new("no such window", "the app has no window"))
+    }
+}
+
+/// Runs operations in the active window (defaulting to `main`, or the first
+/// window in sorted label order).
 struct TauriBridge<R: Runtime> {
     app: AppHandle<R>,
     pending: Arc<Pending>,
+    active_window: Mutex<Option<String>>,
 }
 
 impl<R: Runtime> TauriBridge<R> {
-    /// The window the endpoint drives: `main`, or else any.
+    fn sorted_window_handles(&self) -> Vec<String> {
+        let mut handles: Vec<String> = self.app.webview_windows().into_keys().collect();
+        handles.sort();
+        handles
+    }
+
+    /// The window the endpoint drives: the switched active window, or else
+    /// `main`, or else the first open window in sorted label order.
     fn driven_window(&self) -> Result<WebviewWindow<R>, WebDriverError> {
-        self.app
-            .get_webview_window("main")
-            .or_else(|| self.app.webview_windows().into_values().next())
+        let active = lock_unpoisoned(&self.active_window).clone();
+        if let Some(label) = active {
+            return self.app.get_webview_window(&label).ok_or_else(|| {
+                WebDriverError::new(
+                    "no such window",
+                    format!("window `{label}` is no longer open"),
+                )
+            });
+        }
+        if let Some(main) = self.app.get_webview_window("main") {
+            return Ok(main);
+        }
+        let handles = self.sorted_window_handles();
+        handles
+            .into_iter()
+            .find_map(|label| self.app.get_webview_window(&label))
             .ok_or_else(|| WebDriverError::new("no such window", "the app has no window"))
     }
 }
@@ -228,13 +315,9 @@ impl<R: Runtime> Bridge for TauriBridge<R> {
     fn call(&self, op: &str, args: Value, timeout: Duration) -> Result<Value, WebDriverError> {
         let window = self.driven_window()?;
         let id = self.pending.next.fetch_add(1, Ordering::Relaxed);
-        let (sender, answer) = mpsc::channel();
+        let (sender, answer) = mpsc::sync_channel(1);
         lock_unpoisoned(&self.pending.waiting).insert(id, sender);
-        // Both values are JSON literals, so they are valid JavaScript as they are.
-        let script = format!(
-            "window.__sbrs && window.__sbrs.run({id}, {}, {args});",
-            Value::from(op)
-        );
+        let script = eval_script(id, op, &args);
         if let Err(error) = window.eval(script.as_str()) {
             self.pending.forget(id);
             return Err(WebDriverError::with_source(
@@ -251,6 +334,32 @@ impl<R: Runtime> Bridge for TauriBridge<R> {
                 format!("the page did not answer `{op}` in time"),
             ))
         })
+    }
+
+    fn window_handles(&self) -> Vec<String> {
+        self.sorted_window_handles()
+    }
+
+    fn current_window(&self) -> Result<String, WebDriverError> {
+        let handles = self.sorted_window_handles();
+        let active = lock_unpoisoned(&self.active_window).clone();
+        select_window_handle(&handles, active.as_deref())
+    }
+
+    fn switch_window(&self, handle: &str) -> Result<(), WebDriverError> {
+        if self.app.get_webview_window(handle).is_some() {
+            *lock_unpoisoned(&self.active_window) = Some(handle.to_owned());
+            Ok(())
+        } else {
+            Err(WebDriverError::new(
+                "no such window",
+                format!("no window `{handle}`"),
+            ))
+        }
+    }
+
+    fn reset_window(&self) {
+        *lock_unpoisoned(&self.active_window) = None;
     }
 
     fn window(&self, command: WindowCommand) -> Result<WindowRect, WebDriverError> {
@@ -298,24 +407,28 @@ impl<R: Runtime> Bridge for TauriBridge<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::automation_gate;
+    use super::{BuildProfile, automation_gate, eval_script, select_window_handle};
+    use serde_json::json;
     use std::ffi::OsStr;
 
-    fn gate(value: &str, debug_build: bool) -> bool {
-        automation_gate(Some(OsStr::new(value)), debug_build)
+    fn gate(value: &str, profile: BuildProfile) -> bool {
+        automation_gate(Some(OsStr::new(value)), profile)
     }
 
     #[test]
     fn unset_follows_the_build_profile() {
-        assert!(automation_gate(None, true));
-        assert!(!automation_gate(None, false));
+        assert!(automation_gate(None, BuildProfile::Debug));
+        assert!(!automation_gate(None, BuildProfile::Release));
     }
 
     #[test]
     fn only_one_true_and_on_turn_it_on() {
         for value in ["1", "true", "on", "TRUE", "On"] {
-            assert!(gate(value, false), "{value} in a release build");
-            assert!(gate(value, true), "{value} in a debug build");
+            assert!(
+                gate(value, BuildProfile::Release),
+                "{value} in a release build"
+            );
+            assert!(gate(value, BuildProfile::Debug), "{value} in a debug build");
         }
     }
 
@@ -325,8 +438,14 @@ mod tests {
             "0", "false", "off", "OFF", "no", "yes", "enabled", "2", "maybe", "", " ", " 1", "1 ",
             "truee", "-1", "y",
         ] {
-            assert!(!gate(value, true), "{value:?} in a debug build");
-            assert!(!gate(value, false), "{value:?} in a release build");
+            assert!(
+                !gate(value, BuildProfile::Debug),
+                "{value:?} in a debug build"
+            );
+            assert!(
+                !gate(value, BuildProfile::Release),
+                "{value:?} in a release build"
+            );
         }
     }
 
@@ -335,6 +454,42 @@ mod tests {
     fn a_value_that_is_not_text_turns_it_off() {
         use std::os::unix::ffi::OsStrExt;
         let value = OsStr::from_bytes(&[0x31, 0xff]);
-        assert!(!automation_gate(Some(value), true));
+        assert!(!automation_gate(Some(value), BuildProfile::Debug));
+    }
+
+    #[test]
+    fn eval_script_invokes_bridge_or_replies_fast_when_bridge_is_missing() {
+        let snippet = eval_script(7, "info", &json!({ "what": "ready" }));
+        assert!(snippet.contains("if (window.__sbrs)"));
+        assert!(snippet.contains(r#"window.__sbrs.run(7, "info", {"what":"ready"})"#));
+        assert!(snippet.contains("else if (window.__TAURI_INTERNALS__"));
+        assert!(snippet.contains("plugin:sbrs-automation|reply"));
+        assert!(snippet.contains("no such window"));
+        assert!(snippet.contains("bridge not ready"));
+    }
+
+    #[test]
+    fn select_window_handle_prefers_active_then_main_then_first_sorted_and_errors_when_empty() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            select_window_handle(&empty, None).unwrap_err().error,
+            "no such window"
+        );
+
+        let with_main = vec!["alpha".to_owned(), "main".to_owned(), "zeta".to_owned()];
+        assert_eq!(select_window_handle(&with_main, None).unwrap(), "main");
+        assert_eq!(
+            select_window_handle(&with_main, Some("zeta")).unwrap(),
+            "zeta"
+        );
+        assert_eq!(
+            select_window_handle(&with_main, Some("closed"))
+                .unwrap_err()
+                .error,
+            "no such window"
+        );
+
+        let without_main = vec!["alpha".to_owned(), "zeta".to_owned()];
+        assert_eq!(select_window_handle(&without_main, None).unwrap(), "alpha");
     }
 }

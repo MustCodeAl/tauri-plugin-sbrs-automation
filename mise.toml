@@ -46,12 +46,12 @@ description = "Tests with every feature (via nextest + doctests)"
 run = [{ task = "nextest" }]
 
 [tasks.check-ts]
-description = "The guest-js bindings type-check (tsc --noEmit through Bun)"
+description = "Type-check src/bridge.ts (tsc --noEmit through Bun)"
 run = ["bun install --frozen-lockfile", "bun run check"]
 
 [tasks.build-ts]
-description = "Build the guest-js TypeScript bindings through Bun"
-run = ["bun install --frozen-lockfile", "bun run build"]
+description = "Rebuild src/bridge.js from src/bridge.ts through Bun"
+run = ["bun install --frozen-lockfile", "bun run bridge"]
 
 [tasks.doc]
 description = "Rustdoc with warnings as errors"

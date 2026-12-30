@@ -1,4 +1,4 @@
-// Generated from src/bridge.ts (sha256: 760cbe084c41a9b77eb19aebc61bbc898d615600ff363e50d6205e164491270b); edit bridge.ts and run "bun run bridge".
+// Generated from src/bridge.ts (sha256: a48792c48f0ed4f1094085d6a03d153435884208c8ee46b3d7ecef1a96658684); edit bridge.ts and run "bun run bridge".
 (() => {
   // src/bridge.ts
   (() => {
@@ -25,7 +25,10 @@
       throw error;
     }
     const isElement = (value) => value !== null && typeof value === "object" && value.nodeType === 1 && typeof value.tagName === "string";
-    const isList = (value) => Array.isArray(value) || ["[object NodeList]", "[object HTMLCollection]"].includes(Object.prototype.toString.call(value));
+    const tagOf = (value) => Object.prototype.toString.call(value);
+    const isList = (value) => Array.isArray(value) || ["[object NodeList]", "[object HTMLCollection]"].includes(tagOf(value));
+    const isMap = (value) => value instanceof Map || tagOf(value) === "[object Map]";
+    const isSet = (value) => value instanceof Set || tagOf(value) === "[object Set]";
     const isWindow = (value) => value !== null && typeof value === "object" && value.window === value;
     const viewOf = (element) => element.ownerDocument?.defaultView || window;
     const ref = (element) => {
@@ -43,22 +46,40 @@
         fail("no such element", `no element ${id} in this page`);
       const element = hasWeakRef ? entry.deref() : entry;
       if (!element || !element.isConnected) {
+        elements.delete(id);
+        if (element)
+          elementIds.delete(element);
         fail("stale element reference", `element ${id} is no longer in the page`);
       }
       return element;
     };
-    const wrap = (value) => {
+    const wrap = (value, seen = new WeakSet) => {
+      if (value === null || value === undefined)
+        return null;
+      if (typeof value !== "object")
+        return value;
       if (isElement(value))
         return { [KEY]: ref(value) };
-      if (isList(value))
-        return Array.from(value, wrap);
-      if (value && typeof value === "object" && !isWindow(value)) {
+      if (isWindow(value) || seen.has(value))
+        fail("javascript error", "cyclic object value");
+      seen.add(value);
+      try {
+        const toJson = Reflect.get(value, "toJSON");
+        if (typeof toJson === "function")
+          return wrap(toJson.call(value), seen);
+        if (isList(value))
+          return Array.from(value, (item) => wrap(item, seen));
+        if (isSet(value))
+          return Array.from(value, (item) => wrap(item, seen));
+        if (isMap(value))
+          return Array.from(value.entries(), ([k, v]) => [wrap(k, seen), wrap(v, seen)]);
         const out = {};
         for (const key of Object.keys(value))
-          out[key] = wrap(value[key]);
+          out[key] = wrap(value[key], seen);
         return out;
+      } finally {
+        seen.delete(value);
       }
-      return value === undefined ? null : value;
     };
     const unwrap = (value) => {
       if (Array.isArray(value))

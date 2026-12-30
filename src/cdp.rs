@@ -32,7 +32,9 @@
 //!
 //! Pass `CdpStealthConfig::chromium_args` to CEF (its `command_line_arg`
 //! takes the switch name without the leading `--`, and a value), or call
-//! `CdpStealthConfig::apply_env` before Tauri starts, on WebView2.
+//! `CdpStealthConfig::webview2_args` on WebView2 to obtain merged
+//! `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` without mutating process environment
+//! variables.
 //! The Tauri CEF guide documents `Cef::command_line_arg` and
 //! `Cef::remote_debugging`, which is off by default and, as a port, reachable
 //! by every process on the machine.
@@ -41,7 +43,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 /// The debugging port the launch settings turned on in this process (0: none).
-/// Only [`CdpStealthConfig::chromium_args`] and [`CdpStealthConfig::apply_env`]
+/// Only [`CdpStealthConfig::port`], [`CdpStealthConfig::chromium_args`], and
+/// [`CdpStealthConfig::webview2_args`] (plus [`CdpStealthConfig::webview2_args_with_existing`])
 /// write it, and only with automation on, so the environment of a parent
 /// process can never put a port here.
 static ENABLED_PORT: AtomicU16 = AtomicU16::new(0);
@@ -394,57 +397,135 @@ impl CdpStealthConfig {
         args
     }
 
-    /// Appends the arguments to `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (the
-    /// WebView2 way) and returns them (the CEF way), and records the debugging
-    /// port for the plugin to report. The port is not exported: nothing but
-    /// this variable is set, and WebView2 reads it as it creates its
-    /// environment, so child processes that inherit it inherit the debugging
-    /// switches too (remove it for a child that must not).
-    /// Does nothing when the plugin's automation gate is off.
+    /// Computes merged WebView2 browser arguments against the current process's
+    /// [`WEBVIEW2_ARGS_ENV`] value without mutating the process environment,
+    /// and records the debugging port for the plugin to report.
     ///
-    /// # Safety
+    /// Returns `None` when the plugin's automation gate is off, when no
+    /// debugging port could be activated, or when [`WEBVIEW2_ARGS_ENV`] holds
+    /// non-Unicode bytes or a reserved debugging switch
+    /// (`--remote-debugging-*`, `--remote-allow-origins`, or
+    /// `--edge-webview-switches` in any case or prefix).
     ///
-    /// Call before creating threads or initializing any runtime that might read
-    /// the process environment, normally at the beginning of `main`, before Tauri.
-    pub unsafe fn apply_env(&self) -> Vec<String> {
-        if !crate::Settings::automation_enabled() {
-            return Vec::new();
-        }
-        let existing = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => String::new(),
+    /// Pass [`WebView2Args::env_value`] to Tauri's
+    /// `WebviewWindowBuilder::additional_browser_args` or to a child process
+    /// via `Command::env(args.env_name(), args.env_value())`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "cdp")] {
+    /// use tauri_plugin_sbrs_automation::cdp::CdpStealthConfig;
+    /// let config = CdpStealthConfig::builder().debugging_port(9333).build();
+    /// if let Some(webview2) = config.webview2_args_with_existing(Some("--lang=en-US")) {
+    ///     assert!(webview2.env_value().starts_with("--lang=en-US "));
+    ///     assert!(
+    ///         webview2
+    ///             .args()
+    ///             .iter()
+    ///             .any(|arg| arg == "--remote-debugging-port=9333")
+    ///     );
+    /// }
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn webview2_args(&self) -> Option<WebView2Args> {
+        let existing = match std::env::var(WEBVIEW2_ARGS_ENV) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
             // Bail out because non-Unicode values cannot be inspected or extended losslessly.
-            Err(std::env::VarError::NotUnicode(_)) => return Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => return None,
         };
-        // Bail out because reserved switches could hijack or bypass our loopback endpoint.
-        if is_reserved(&existing) {
-            return Vec::new();
-        }
-        let args = self.chromium_args();
-        // Leave the environment untouched because no debugging port was activated.
-        if args.is_empty() {
-            return Vec::new();
-        }
-
-        let additional = args
-            .iter()
-            .map(|arg| webview2_argument(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let combined = if existing.is_empty() {
-            additional
-        } else {
-            format!("{existing} {additional}")
-        };
-
-        // SAFETY: the caller guarantees exclusive access to the process
-        // environment before any threads or runtime are started. The value has
-        // no NUL bytes and the key is a fixed, valid environment name.
-        unsafe {
-            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", combined);
-        }
-        args
+        self.webview2_args_with_existing(existing.as_deref())
     }
+
+    /// Computes merged WebView2 browser arguments against an explicit
+    /// `existing` [`WEBVIEW2_ARGS_ENV`] value without reading or mutating
+    /// process environment variables, and records the debugging port for the
+    /// plugin to report.
+    ///
+    /// Returns `None` when the plugin's automation gate is off, when `existing`
+    /// holds a reserved debugging switch, or when no debugging port could be
+    /// activated.
+    #[must_use]
+    pub fn webview2_args_with_existing(&self, existing: Option<&str>) -> Option<WebView2Args> {
+        if !crate::Settings::automation_enabled() {
+            return None;
+        }
+        let existing = existing.unwrap_or("");
+        // Bail out because reserved switches could hijack or bypass our loopback endpoint.
+        if is_reserved(existing) {
+            return None;
+        }
+        merge_webview2_args(self.chromium_args(), Some(existing))
+    }
+}
+
+/// Environment variable read by Microsoft WebView2 when creating its browser environment.
+#[cfg(feature = "cdp")]
+pub const WEBVIEW2_ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+
+/// Merged WebView2 browser arguments computed without mutating process environment variables (feature `cdp`).
+///
+/// Pass [`env_value`](Self::env_value) to Tauri's
+/// `WebviewWindowBuilder::additional_browser_args` or to a child process via
+/// `Command::env(args.env_name(), args.env_value())`, or inspect individual
+/// switches with [`args`](Self::args).
+#[cfg(feature = "cdp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebView2Args {
+    env_value: String,
+    args: Vec<String>,
+}
+
+#[cfg(feature = "cdp")]
+impl WebView2Args {
+    /// Returns the WebView2 environment variable name ([`WEBVIEW2_ARGS_ENV`]).
+    #[must_use]
+    pub const fn env_name(&self) -> &'static str {
+        WEBVIEW2_ARGS_ENV
+    }
+
+    /// Returns the merged Windows-quoted argument string ready for WebView2.
+    #[must_use]
+    pub fn env_value(&self) -> &str {
+        &self.env_value
+    }
+
+    /// Returns the individual Chromium arguments produced by [`CdpStealthConfig`].
+    #[must_use]
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// Consumes `self` and returns the owned Chromium arguments.
+    #[must_use]
+    pub fn into_args(self) -> Vec<String> {
+        self.args
+    }
+}
+
+/// Merges resolved Chromium `args` with an optional existing [`WEBVIEW2_ARGS_ENV`] string.
+#[cfg(feature = "cdp")]
+fn merge_webview2_args(args: Vec<String>, existing: Option<&str>) -> Option<WebView2Args> {
+    if args.is_empty() {
+        return None;
+    }
+    let existing = existing.unwrap_or("");
+    if is_reserved(existing) {
+        return None;
+    }
+    let additional = args
+        .iter()
+        .map(|arg| webview2_argument(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let env_value = if existing.is_empty() {
+        additional
+    } else {
+        format!("{existing} {additional}")
+    };
+    Some(WebView2Args { env_value, args })
 }
 
 /// Opt-in launch flags that reduce automation signals and background throttling,
@@ -549,7 +630,11 @@ mod devtools;
 mod discovery_tests {
     use super::{devtools, discovery_with, parse_content_length};
     use serde_json::{Value, json};
-    use std::time::{Duration, Instant};
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(2);
 
@@ -562,6 +647,67 @@ mod discovery_tests {
         })
     }
 
+    /// Serves `/json/version` on a free port while keeping every accepted socket open.
+    fn serve_devtools_keeping_the_connection() -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind keep-open mock devtools listener");
+        let port = listener
+            .local_addr()
+            .expect("read keep-open listener address")
+            .port();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let reply = devtools::http("HTTP/1.1 200 OK", &devtools::version_body(port));
+                if let Err(error) = stream.write_all(reply.as_bytes()) {
+                    eprintln!("mock devtools server write failed: {error}");
+                }
+                held.push(stream);
+            }
+        });
+        port
+    }
+
+    /// Accepts loopback connections and never writes a response.
+    fn serve_silence() -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind silent mock devtools listener");
+        let port = listener
+            .local_addr()
+            .expect("read silent listener address")
+            .port();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        port
+    }
+
+    /// Runs `discovery_with` on a worker thread and bounds completion with `recv_timeout`.
+    fn discovery_within_budget(port: u16, probe_timeout: Duration, budget: Duration) -> Value {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let result = discovery_with(Some(port), probe_timeout);
+            if sender.try_send(result).is_err() {
+                // The test receiver already timed out.
+            }
+        });
+        receiver
+            .recv_timeout(budget)
+            .expect("discovery probe should finish within the test budget")
+    }
+
     #[test]
     fn without_a_port_the_answer_is_disabled() {
         assert_eq!(discovery_with(None, WAIT), answer("disabled", None));
@@ -569,7 +715,7 @@ mod discovery_tests {
 
     #[test]
     fn a_port_where_devtools_answers_is_advertised() {
-        let port = devtools::serve_devtools();
+        let port = devtools::serve_devtools_on(0);
         assert_eq!(
             discovery_with(Some(port), WAIT),
             answer("ready", Some(port))
@@ -588,13 +734,15 @@ mod discovery_tests {
     #[test]
     fn a_listener_that_is_not_devtools_is_not_advertised() {
         let others = [
-            devtools::serve_raw(|_| devtools::http("HTTP/1.1 200 OK", r#"{"hello":"world"}"#)),
-            devtools::serve_raw(|port| {
+            devtools::serve_on(0, |_| {
+                devtools::http("HTTP/1.1 200 OK", r#"{"hello":"world"}"#)
+            }),
+            devtools::serve_on(0, |port| {
                 devtools::http("HTTP/1.1 404 Not Found", &devtools::version_body(port))
             }),
-            devtools::serve_raw(|_| devtools::http("HTTP/1.1 200 OK", "<html></html>")),
-            devtools::serve_raw(|_| "SSH-2.0-OpenSSH_9.0\r\n".to_owned()),
-            devtools::serve_raw(|port| {
+            devtools::serve_on(0, |_| devtools::http("HTTP/1.1 200 OK", "<html></html>")),
+            devtools::serve_on(0, |_| "SSH-2.0-OpenSSH_9.0\r\n".to_owned()),
+            devtools::serve_on(0, |port| {
                 devtools::http(
                     "HTTP/1.1 200 OK",
                     &devtools::version_body(port).replace(
@@ -615,24 +763,20 @@ mod discovery_tests {
 
     #[test]
     fn a_listener_that_never_answers_is_given_up_on() {
-        let port = devtools::serve_silence();
-        let started = Instant::now();
+        let port = serve_silence();
         assert_eq!(
-            discovery_with(Some(port), Duration::from_millis(300)),
+            discovery_within_budget(port, Duration::from_millis(300), Duration::from_secs(5)),
             answer("unreachable", None)
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
     fn an_answer_with_its_length_needs_no_closed_connection() {
-        let port = devtools::serve_devtools_keeping_the_connection();
-        let started = Instant::now();
+        let port = serve_devtools_keeping_the_connection();
         assert_eq!(
-            discovery_with(Some(port), Duration::from_secs(10)),
+            discovery_within_budget(port, Duration::from_secs(10), Duration::from_secs(5)),
             answer("ready", Some(port))
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -669,7 +813,9 @@ mod tests {
 
     #[test]
     fn an_unset_port_is_a_free_loopback_port_that_stays_the_same() {
-        let port = unset().resolve(true).unwrap();
+        let port = unset()
+            .resolve(true)
+            .expect("unset debugging port should resolve to a free port");
         assert_ne!(port, 0);
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
         assert_eq!(unset().resolve(true), Some(port));
@@ -695,8 +841,12 @@ mod tests {
 
     #[test]
     fn a_port_that_is_taken_enables_nothing() {
-        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = taken.local_addr().unwrap().port();
+        let taken =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied loopback port");
+        let port = taken
+            .local_addr()
+            .expect("read occupied loopback port address")
+            .port();
         let config = CdpStealthConfig::builder()
             .debugging_port(port)
             .stealth_args(true)
@@ -807,7 +957,10 @@ mod tests {
             ]
         );
         assert_eq!(&args[2..args.len() - 1], STEALTH_ARGS);
-        assert_eq!(args.last().unwrap(), "--lang=en-US");
+        assert_eq!(
+            args.last().expect("extra argument should be appended"),
+            "--lang=en-US"
+        );
     }
 
     #[test]
@@ -880,5 +1033,44 @@ mod tests {
         ] {
             assert!(!is_reserved(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn webview2_args_merges_and_quotes_without_mutating_env() {
+        let port = devtools::free_port();
+        let config = CdpStealthConfig::builder()
+            .debugging_port(port)
+            .arg("--user-agent=My \"App\" 1.0")
+            .build();
+        let expected = config.args_with(true);
+        let merged = merge_webview2_args(expected.clone(), Some("--lang=fr-FR"))
+            .expect("valid existing args should merge with generated arguments");
+        assert_eq!(merged.env_name(), WEBVIEW2_ARGS_ENV);
+        assert_eq!(merged.args(), expected.as_slice());
+        assert!(merged.env_value().starts_with("--lang=fr-FR "));
+        assert!(
+            merged
+                .env_value()
+                .contains(&format!("--remote-debugging-port={port}"))
+        );
+        assert!(
+            merged
+                .env_value()
+                .contains("\"--user-agent=My \\\"App\\\" 1.0\"")
+        );
+        assert_eq!(merged.into_args(), expected);
+
+        let fresh = merge_webview2_args(config.args_with(true), None)
+            .expect("empty existing value should still produce WebView2 args");
+        assert!(
+            fresh
+                .env_value()
+                .starts_with(&format!("--remote-debugging-port={port}"))
+        );
+        assert!(
+            merge_webview2_args(config.args_with(true), Some("--remote-debugging-port=9999"))
+                .is_none()
+        );
+        assert!(merge_webview2_args(Vec::new(), Some("--lang=fr-FR")).is_none());
     }
 }

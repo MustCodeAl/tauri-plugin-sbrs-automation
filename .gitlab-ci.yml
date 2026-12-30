@@ -49,10 +49,10 @@ variables:
   CARGO_TERM_COLOR: always
   # A GitLab cache can only hold paths inside the project folder, so cargo keeps its registry there.
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
-  MISE_VERSION: "v2026.12.0"
+  MISE_VERSION: "v2026.12.21"
   MISE_INSTALL_PATH: /usr/local/bin/mise
-  MBX_VERSION: "v2.1.0"
-  UNSLOPPY_VERSION: "v0.8.0"
+  MBX_VERSION: "v2.6.1"
+  UNSLOPPY_VERSION: "v0.10.1"
 
 .rules_automatic:
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -97,6 +97,19 @@ variables:
   - export PATH="$HOME/.local/share/mbx/bin:$PATH"
   - mise exec -- which cargo
 
+.mold_install:
+  # Install the `mold` linker (`aqua:rui314/mold`) via mise with `mold` + `ld.mold` on PATH.
+  - |
+    if ! command -v mold >/dev/null || ! command -v ld.mold >/dev/null; then
+      MISE_ENABLE_TOOLS=mold mise use -g mold@latest
+      mold_bin=$(MISE_ENABLE_TOOLS=mold mise which mold)
+      mkdir -p "$HOME/.local/bin"
+      ln -sf "$mold_bin" "$HOME/.local/bin/mold"
+      ln -sf "$mold_bin" "$HOME/.local/bin/ld.mold"
+    fi
+  - export PATH="$HOME/.local/bin:$PATH"
+  - mold --version
+
 .mbx_cache:
   variables:
     MBX_CACHE_DIR: $CI_PROJECT_DIR/.mbx
@@ -109,9 +122,12 @@ variables:
     MBX_GC_AUTO: "0"
     MBX_SCHEDULER_TESTS: "1"
     MBX_SUMMARY: "ci"
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
   before_script:
     - !reference [.rust, before_script]
     - !reference [.mbx_install]
+    - !reference [.mold_install]
   cache:
     key: "mbx-rust-${RUST_VERSION}"
     paths:
@@ -165,7 +181,7 @@ test:
 
 # `bun run check` is `tsc --noEmit`.
 typecheck:
-  image: ghcr.io/jdx/mise:2026.12.0-debian
+  image: ghcr.io/jdx/mise:2026.12.21-debian
   rules:
     - !reference [.rules_automatic]
   variables:
@@ -236,7 +252,7 @@ unsloppy:
   script:
     - |
       if [ ! -x "$CI_PROJECT_DIR/.unsloppy-bin/bin/unsloppy" ] || ! "$CI_PROJECT_DIR/.unsloppy-bin/bin/unsloppy" --version | grep -q "${UNSLOPPY_VERSION#v}"; then
-        cargo install --git https://github.com/MustCodeAl/unsloppy.git --tag "$UNSLOPPY_VERSION" --locked --root "$CI_PROJECT_DIR/.unsloppy-bin" cli-app
+        cargo install --git https://github.com/MustCodeAl/unsloppy.git --tag "$UNSLOPPY_VERSION" --locked --root "$CI_PROJECT_DIR/.unsloppy-bin" unsloppy-cli
       fi
     - export PATH="$CI_PROJECT_DIR/.unsloppy-bin/bin:$PATH"
     - unsloppy --version

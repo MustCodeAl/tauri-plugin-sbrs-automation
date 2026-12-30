@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-sbrs-automation"
-version = "0.3.5"
+version = "0.4.0"
 description = "Drive a Tauri app's webview from seleniumbase-rs (sbrs) tests: a W3C WebDriver endpoint inside the app, on macOS, Windows and Linux"
 edition = "2024"
 rust-version = "1.101"
@@ -31,10 +31,10 @@ required-features = ["cdp"]
 tauri = { version = "=3.0.0-alpha.6", default-features = false }
 serde_json = "1"
 tiny_http = "0.12"
-# Feature `stealth` only. Plain git URLs so Cargo unifies `seleniumbase-rs` across
-# the plugin, `seleniumbase-rs-stealth`, and any app that depends on them.
-seleniumbase-rs = { version = "0.18.0", git = "https://github.com/MustCodeAl/seleniumbase-rs", default-features = false, optional = true }
-seleniumbase-rs-stealth = { version = "0.18.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", default-features = false, features = ["client"], optional = true }
+# Feature `stealth` only. Matching git URLs and release tags so Cargo unifies `seleniumbase-rs`
+# across the plugin, `seleniumbase-rs-stealth`, and any app that depends on them.
+seleniumbase-rs = { version = "0.19.1", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.19.1", default-features = false, optional = true }
+seleniumbase-rs-stealth = { version = "0.19.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", tag = "v0.19.0", default-features = false, features = ["client"], optional = true }
 
 [build-dependencies]
 tauri-plugin = { version = "=3.0.0-alpha.4", features = ["build"] }

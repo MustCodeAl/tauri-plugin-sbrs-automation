@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- **Multi-Browser Profile Manager & Runtime Overrides (`examples/tauri-profile-manager`)**:
+  - Added multi-browser Pure CDP driving across Chromium engines plus Firefox WebDriver BiDi and Safari WebDriver launch/runtime overrides (`src-tauri/src/session/`, `src-tauri/src/multi_login.rs`, `src-tauri/src/models/`).
+  - Expanded the Profile Manager UI (`src/index.html`, `src/main.js`) to support all 8 browsers (`Chrome`, `Edge`, `Brave`, `Opera`, `Vivaldi`, `Chromium`, `Firefox`, `Safari`) alongside per-profile `browser_core_id` and `executable_path` overrides.
+
+### Fixed
+
+- **Bridge serialization and stale element cleanup (`src/bridge.ts`, `src/bridge.js`, `tests/bridge.test.mjs`)**: Added `WeakSet`-based cycle detection in `wrap()` throwing W3C `javascript error` instead of overflowing the stack, honored `toJSON()` (including `Date` and custom objects), serialized `Map` and `Set` instances, and evicted stale/detached element keys in `get()`.
+- **Fast-fail eval when bridge is absent (`src/lib.rs`)**: Added an `else if` branch in the `window.eval()` snippet that immediately replies via Tauri IPC with `no such window` (`bridge not ready in webview`) when `window.__sbrs` is missing instead of waiting 30 seconds for timeout.
+- **Deterministic multi-window tracking (`src/lib.rs`, `src/webdriver.rs`, `src/webdriver/protocol.rs`)**: Sorted window handles deterministically, tracked the switched active window handle across `GET /window`, `GET /window/handles`, and `POST /window`, and returned `no such window` / `[]` when zero windows exist.
+- **Single-session enforcement and readiness reporting (`src/webdriver.rs`)**: Rejected concurrent `POST /session` requests with `session not created` while a session is active or initializing, released the slot automatically if startup fails, and reported `"ready": false` from `GET /status` while busy.
+- **URL path percent-decoding (`src/webdriver.rs`, `src/webdriver/protocol.rs`)**: Percent-decoded URL path segments per RFC 3986 after splitting on `/` (preserving literal `+` and rejecting malformed/non-UTF-8 escapes with `400 invalid argument`).
+- **Cross-platform bridge build path (`scripts/bridge.mjs`)**: Resolved `src/bridge.ts` via `fileURLToPath(source)` from `node:url` instead of `source.pathname`.
+
+- **Single-injection Pure CDP init scripts (`examples/tauri-profile-manager/src-tauri/src/session/pure_cdp.rs`)**: Registered profile stealth and `localStorage` init scripts once via `browser.add_init_script` (which covers both the initial tab and newly attached tabs) instead of injecting them both per-page and browser-wide.
+
+### Changed
+
+- **Ecosystem Duplicate-Stack Consolidation & Error Unification (`src/`, `examples/tauri-profile-manager`)**:
+  - Consolidated browser binary discovery and path resolution in `src-tauri/src/browser_cores.rs` onto `seleniumbase_rs::browser::binaries`.
+  - Replaced four ad-hoc error structs in `examples/tauri-profile-manager/src-tauri` with a unified `thiserror` `AppError` (`src-tauri/src/error.rs`) preserving underlying error sources.
+  - Migrated `examples/tauri-profile-manager` HTTP server from `actix-web` to `axum` 0.8 + `tower-http` 0.6 + `reqwest` 0.13 and split monolithic `api`, `models`, `session`, and `storage` modules into focused submodules (`src-tauri/src/{api,models,session,storage}/`).
+  - Deduplicated mutex poison recovery onto shared `lock_unpoisoned` helpers and resolved timezone-matched locale/coordinate defaults via `seleniumbase_rs_stealth::identity::fingerprint::randomize::locale_of_timezone`.
+- **Pure, zero-`unsafe` WebView2 CDP configuration (`src/cdp.rs`, `tests/cdp_env.rs`, `README.md`)**: Replaced `unsafe fn CdpStealthConfig::apply_env` (which mutated process-global `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` via `std::env::set_var`) with pure, safe `CdpStealthConfig::webview2_args` and `CdpStealthConfig::webview2_args_with_existing` returning `Option<WebView2Args>` (`env_name()`, `env_value()`, `args()`, `into_args()`) plus `cdp::WEBVIEW2_ARGS_ENV` so callers can pass arguments directly to `WebviewWindowBuilder::additional_browser_args` or `Command::env` without process-global env mutation or `unsafe`.
+- **Modularize WebDriver layer and enforce BeautifulRust hygiene (`src/webdriver.rs`, `src/webdriver/protocol.rs`, `src/webdriver/tests.rs`, `src/lib.rs`, `clippy.toml`)**: Extracted protocol types/helpers into `src/webdriver/protocol.rs` and unit tests into `src/webdriver/tests.rs`, added `Bridge::sleep` for deterministic non-wall-clock action tests, replaced raw `bool` parameters with semantic enums (`BuildProfile`, `ReplyOutcome`), switched pending reply channels to bounded `mpsc::sync_channel(1)`, and preserved source errors in `new_session`.
+- **Release, Supply-Chain, and CI Alignment (`0.4.0` / `v0.19.1` & `v0.19.0`)**:
+  - Bumped `tauri-plugin-sbrs-automation`, bridge `package.json`, and `examples/tauri-profile-manager` (`Cargo.toml`, `package.json`, `tauri.conf.json`) to `0.4.0`.
+  - Pinned `seleniumbase-rs` to `version = "0.19.1"` (`tag = "v0.19.1"`) and `seleniumbase-rs-stealth` to `version = "0.19.0"` (`tag = "v0.19.0"`) across both plugin and example manifests.
+  - Added `renovate.json` and `context7.json`, refreshed `deny.toml` licenses and `mise.toml` bridge tasks, and updated `.gitlab-ci.yml` to `mise` `v2026.12.21`, `mbx` `v2.6.1`, `mold` linker on Linux `mbx` jobs, and `unsloppy` `v0.10.1` (`unsloppy-cli`).
+
 ## [0.3.5] - 2026-12-24
 
 ### Added
