@@ -1,6 +1,5 @@
-# cargo-deny configuration: supply-chain gate for tauri-profile-manager example.
-#
-# Modelled on the deny.toml of tauri-plugin-sbrs-automation.
+# cargo-deny configuration for the standalone tauri-profile-manager example workspace.
+# Mirrors the root deny.toml supply-chain policy plus bzip2-1.0.6 for CEF's download-cef build dep.
 
 [graph]
 all-features = true
@@ -21,7 +20,9 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
     "CC0-1.0",
+    "BSL-1.0",
     "Unlicense",
+    "bzip2-1.0.6",
 ]
 confidence-threshold = 0.9
 
