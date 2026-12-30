@@ -15,6 +15,7 @@ use seleniumbase_rs::sb_cdp::{Browser as CdpBrowser, ContextOptions, LaunchOptio
 use seleniumbase_rs_stealth::client::PageFingerprintExt;
 use seleniumbase_rs_stealth::identity::Fingerprint;
 
+use crate::error::AppError;
 use crate::models::{BrowserCookie, Profile, resolve_fingerprint};
 
 /// Selectors used when an account specifies login credentials.
@@ -219,37 +220,6 @@ impl std::error::Error for MultiLoginError {
     }
 }
 
-#[derive(Debug)]
-struct ContextStepError {
-    message: String,
-    source: Box<dyn std::error::Error + Send + Sync>,
-}
-
-impl ContextStepError {
-    fn with_source(
-        context: impl Into<String>,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        let context = context.into();
-        Self {
-            message: format!("{context}: {source}"),
-            source: Box::new(source),
-        }
-    }
-}
-
-impl fmt::Display for ContextStepError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ContextStepError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
 /// Validates target URL (`http`/`https`), account list, and optional proxies.
 ///
 /// # Errors
@@ -441,7 +411,7 @@ async fn run_single_context(
     target_url: &str,
     selectors: &MultiLoginSelectors,
     account: &ValidatedAccount,
-) -> Result<MultiLoginContextResult, ContextStepError> {
+) -> Result<MultiLoginContextResult, AppError> {
     let options = match &account.proxy {
         Some(proxy) => ContextOptions::new().proxy(proxy.clone()),
         None => ContextOptions::new(),
@@ -449,26 +419,26 @@ async fn run_single_context(
     let context = browser
         .new_context_with(options)
         .await
-        .map_err(|e| ContextStepError::with_source("Failed to create browser context", e))?;
+        .map_err(|e| AppError::with_source("Failed to create browser context", e))?;
     let context_id = context.id().to_owned();
 
-    let step_result: Result<(Vec<BrowserCookie>, bool, Option<String>), ContextStepError> = async {
+    let step_result: Result<(Vec<BrowserCookie>, bool, Option<String>), AppError> = async {
         let page = context
             .new_page()
             .await
-            .map_err(|e| ContextStepError::with_source("Failed to open page in context", e))?;
+            .map_err(|e| AppError::with_source("Failed to open page in context", e))?;
         if let Some(fp) = &account.fingerprint {
             page.apply_fingerprint(fp)
                 .await
-                .map_err(|e| ContextStepError::with_source("Failed to apply fingerprint", e))?;
+                .map_err(|e| AppError::with_source("Failed to apply fingerprint", e))?;
         } else if let Some(ua) = &account.user_agent {
             page.execute("Network.setUserAgentOverride", json!({ "userAgent": ua }))
                 .await
-                .map_err(|e| ContextStepError::with_source("Failed to set user agent", e))?;
+                .map_err(|e| AppError::with_source("Failed to set user agent", e))?;
         }
         page.goto(target_url)
             .await
-            .map_err(|e| ContextStepError::with_source("Navigation failed", e))?;
+            .map_err(|e| AppError::with_source("Navigation failed", e))?;
 
         let mut step_error = None;
         let authenticated = match maybe_submit_credentials(&page, selectors, account).await {
@@ -480,7 +450,7 @@ async fn run_single_context(
         };
         let cookies = read_context_cookies(&page, target_url)
             .await
-            .map_err(|e| ContextStepError::with_source("Failed to read cookies", e))?;
+            .map_err(|e| AppError::with_source("Failed to read cookies", e))?;
         Ok((cookies, authenticated, step_error))
     }
     .await;
@@ -512,7 +482,7 @@ async fn maybe_submit_credentials(
     page: &Page,
     selectors: &MultiLoginSelectors,
     account: &ValidatedAccount,
-) -> Result<bool, ContextStepError> {
+) -> Result<bool, AppError> {
     let (Some(username), Some(password)) = (&account.username, &account.password) else {
         return Ok(false);
     };
@@ -535,15 +505,18 @@ async fn maybe_submit_credentials(
         return Ok(false);
     };
 
-    page.locator(u_sel).fill(username).await.map_err(|e| {
-        ContextStepError::with_source(format!("Failed to fill username ({u_sel})"), e)
-    })?;
-    page.locator(p_sel).fill(password).await.map_err(|e| {
-        ContextStepError::with_source(format!("Failed to fill password ({p_sel})"), e)
-    })?;
-    page.locator(s_sel).click().await.map_err(|e| {
-        ContextStepError::with_source(format!("Failed to submit form ({s_sel})"), e)
-    })?;
+    page.locator(u_sel)
+        .fill(username)
+        .await
+        .map_err(|e| AppError::with_source(format!("Failed to fill username ({u_sel})"), e))?;
+    page.locator(p_sel)
+        .fill(password)
+        .await
+        .map_err(|e| AppError::with_source(format!("Failed to fill password ({p_sel})"), e))?;
+    page.locator(s_sel)
+        .click()
+        .await
+        .map_err(|e| AppError::with_source(format!("Failed to submit form ({s_sel})"), e))?;
     Ok(true)
 }
 

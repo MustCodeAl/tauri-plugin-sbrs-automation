@@ -44,63 +44,9 @@ use tauri_runtime_cef::{
 };
 use tracing::{error, warn};
 
+use crate::error::AppError;
 use crate::models::{BrowserCookie, ReferrerRule};
 use crate::session::{compile_referrer_rules, cookie_params};
-
-/// Why opening or controlling a profile's app window failed.
-#[derive(Debug)]
-pub struct AppWindowError {
-    message: String,
-    source: Option<Box<dyn std::error::Error + Send + Sync>>,
-}
-
-impl fmt::Display for AppWindowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for AppWindowError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source
-            .as_deref()
-            .map(|error| error as &(dyn std::error::Error + 'static))
-    }
-}
-
-impl From<SeleniumBaseError> for AppWindowError {
-    fn from(error: SeleniumBaseError) -> Self {
-        Self::from_source(error)
-    }
-}
-
-impl AppWindowError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            source: None,
-        }
-    }
-
-    fn with_source(
-        context: impl Into<String>,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        let context = context.into();
-        let message = format!("{context}: {source}");
-        Self {
-            message,
-            source: Some(Box::new(source)),
-        }
-    }
-
-    fn from_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self {
-            message: source.to_string(),
-            source: Some(Box::new(source)),
-        }
-    }
-}
 
 /// A proxy address a webview takes: `http`, `https` or `socks5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +90,7 @@ fn data_store_id(label: &str) -> [u8; 16] {
 
 /// Joins the window's CEF DevTools channel to the plugin's bridge. The
 /// observer only hands answers on, so it never blocks CEF's UI thread.
-fn connect<R>(window: &Webview<R>, login: Option<Proxy>) -> Result<DevToolsChannel, AppWindowError>
+fn connect<R>(window: &Webview<R>, login: Option<Proxy>) -> Result<DevToolsChannel, AppError>
 where
     R: Runtime,
     R::WebviewDispatcher: AsCefWebviewDispatcher,
@@ -172,7 +118,7 @@ where
             },
             DevToolsProtocol::Message(_) => {}
         })
-        .map_err(|e| AppWindowError::with_source("Could not reach the window's DevTools", e))?;
+        .map_err(|e| AppError::with_source("Could not reach the window's DevTools", e))?;
     Ok(channel)
 }
 
@@ -204,12 +150,12 @@ fn answer_fetch<R>(
         return;
     };
     let sent = allocate_devtools_message_id()
-        .map_err(AppWindowError::from_source)
+        .map_err(AppError::from_source)
         .and_then(|id| {
             let message = json!({ "id": id, "method": command, "params": params });
             window
                 .send_dev_tools_message(message.to_string().as_bytes())
-                .map_err(AppWindowError::from_source)
+                .map_err(AppError::from_source)
         });
     if let Err(error) = sent {
         warn!(command, error = %error, "could not answer a paused request or a password prompt");
@@ -341,12 +287,12 @@ impl ProfileWindow {
     ///
     /// When the profile has no fingerprint, its id cannot be part of a window
     /// label, or `url` is not an `http` or `https` address.
-    pub fn plan(profile: &Profile, url: Option<&str>) -> Result<Self, AppWindowError> {
+    pub fn plan(profile: &Profile, url: Option<&str>) -> Result<Self, AppError> {
         let url = start_url(url)?;
         let label = window_label(&profile.id)?;
         let config = build_config(profile)?;
         let fingerprint = resolve_fingerprint(profile).ok_or_else(|| {
-            AppWindowError::new(format!(
+            AppError::msg(format!(
                 "\"{}\" has no fingerprint to open with: randomize it or set one first",
                 profile.name
             ))
@@ -373,7 +319,7 @@ impl ProfileWindow {
     /// # Errors
     ///
     /// What Tauri reports when it cannot build the window.
-    pub fn open<R, M>(self, manager: &M) -> Result<(), AppWindowError>
+    pub fn open<R, M>(self, manager: &M) -> Result<(), AppError>
     where
         R: Runtime,
         R::WebviewDispatcher: AsCefWebviewDispatcher,
@@ -389,7 +335,7 @@ impl ProfileWindow {
             proxy_login,
             referrer_rules,
         } = self;
-        let failed = |e: tauri::Error| AppWindowError::with_source("Could not open the window", e);
+        let failed = |e: tauri::Error| AppError::with_source("Could not open the window", e);
         let window = WindowBuilder::new(manager, &label)
             .title(title)
             .inner_size(WIDTH, HEIGHT)
@@ -570,9 +516,9 @@ pub async fn control(
     toolbar: &str,
     action: Option<PageAction>,
     typed: Option<&str>,
-) -> Result<(), AppWindowError> {
+) -> Result<(), AppError> {
     let channel = windows.for_toolbar(toolbar).ok_or_else(|| {
-        AppWindowError::new(format!(
+        AppError::msg(format!(
             "{toolbar} is not the toolbar of an open profile window"
         ))
     })?;
@@ -602,7 +548,7 @@ pub async fn control(
         }
         (None, None) => return Ok(()),
     };
-    sent.map(drop).map_err(AppWindowError::from)
+    sent.map(drop).map_err(AppError::from)
 }
 
 /// The id of the history entry one step back or forward of the current one,
@@ -619,10 +565,10 @@ fn history_step(history: &Value, step: PageAction) -> Option<i64> {
 
 /// What the address bar goes to: an `http` or `https` address, with
 /// `https://` added when none is typed.
-fn address(typed: &str) -> Result<Url, AppWindowError> {
+fn address(typed: &str) -> Result<Url, AppError> {
     let typed = typed.trim();
     if typed.is_empty() {
-        return Err(AppWindowError::new("Type an address"));
+        return Err(AppError::msg("Type an address"));
     }
     let full = if typed.contains("://") {
         typed.to_owned()
@@ -630,28 +576,28 @@ fn address(typed: &str) -> Result<Url, AppWindowError> {
         format!("https://{typed}")
     };
     let url = Url::parse(&full)
-        .map_err(|e| AppWindowError::with_source(format!("Not a web address: {typed}"), e))?;
+        .map_err(|e| AppError::with_source(format!("Not a web address: {typed}"), e))?;
     if matches!(url.scheme(), "http" | "https") {
         Ok(url)
     } else {
-        Err(AppWindowError::new(format!(
+        Err(AppError::msg(format!(
             "Only http and https pages open here, not {typed}"
         )))
     }
 }
 
 /// The page to open: an `http` or `https` address, or `about:blank`.
-fn start_url(url: Option<&str>) -> Result<Url, AppWindowError> {
+fn start_url(url: Option<&str>) -> Result<Url, AppError> {
     let text = url
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or(BLANK);
     let parsed = Url::parse(text)
-        .map_err(|e| AppWindowError::with_source(format!("Not a web address: {text}"), e))?;
+        .map_err(|e| AppError::with_source(format!("Not a web address: {text}"), e))?;
     if parsed.as_str() == BLANK || matches!(parsed.scheme(), "http" | "https") {
         Ok(parsed)
     } else {
-        Err(AppWindowError::new(format!(
+        Err(AppError::msg(format!(
             "Only http and https pages open in an app window, not {text}"
         )))
     }
@@ -660,10 +606,10 @@ fn start_url(url: Option<&str>) -> Result<Url, AppWindowError> {
 /// A label no other window has. An id of anything but ASCII letters, digits,
 /// `-` and `_` is refused rather than changed, so two profiles can never
 /// share a label.
-fn window_label(id: &str) -> Result<String, AppWindowError> {
+fn window_label(id: &str) -> Result<String, AppError> {
     let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     if id.is_empty() || !id.chars().all(fits) {
-        return Err(AppWindowError::new(format!(
+        return Err(AppError::msg(format!(
             "The profile id {id:?} cannot name a window"
         )));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "tauri-profile-manager"
-version = "0.1.0"
+version = "0.4.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -37,16 +37,18 @@ tauri-plugin-opener = "=3.0.0-alpha.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# `turso` provides `storage::ProfileVault`, the encrypted profile store. Plain
-# git URLs match `seleniumbase-rs-stealth` and the plugin so Cargo unifies all
-# copies of `seleniumbase-rs` to one commit.
-seleniumbase-rs = { version = "0.18.0", git = "https://github.com/MustCodeAl/seleniumbase-rs", features = ["turso"] }
-seleniumbase-rs-stealth = { version = "0.18.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", default-features = false, features = ["client"] }
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "net", "sync", "macros"] }
+# `turso` provides `storage::ProfileVault`, the encrypted profile store. Matching
+# git URLs and release tags align `seleniumbase-rs-stealth` and the plugin so Cargo
+# unifies all copies of `seleniumbase-rs` to one commit.
+seleniumbase-rs = { version = "0.19.1", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.19.1", features = ["turso"] }
+seleniumbase-rs-stealth = { version = "0.19.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", tag = "v0.19.0", default-features = false, features = ["client"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "net", "signal", "sync", "macros"] }
 uuid = { version = "1", features = ["v4"] }
-actix-web = "4"
-actix-cors = "0.7"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+# Reuse `seleniumbase-rs`'s `ring` TLS crypto provider via `install_tls_provider()`.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+thiserror = "2"
 tracing = "0.1"
 # The vault passphrase lives in the operating system's keychain. Keyring 4's
 # `v1` feature is the simple API; it pulls in only the store for the target
@@ -61,14 +63,15 @@ ring = "0.17"
 # `stealth` feature gives a profile's app window the profile's fingerprint
 # (`src/app_window.rs`) and is fit for a shipped build: no port, no listener.
 # Its WebDriver endpoint is registered only with the `e2e` feature.
-tauri-plugin-sbrs-automation = { path = "../../..", features = ["stealth"] }
+tauri-plugin-sbrs-automation = { path = "../../..", version = "0.4.0", features = ["stealth"] }
 
 [dev-dependencies]
 # `test-util` adds `sb_cdp::Browser::new_mocked`, so Pure CDP sessions can be
 # tested without launching Chrome.
-seleniumbase-rs = { version = "0.18.0", git = "https://github.com/MustCodeAl/seleniumbase-rs", features = ["turso", "test-util"] }
+seleniumbase-rs = { version = "0.19.1", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.19.1", features = ["turso", "test-util"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # Starts the app and drives its window; needs the plugin, so only with `e2e`.
 [[test]]
@@ -82,3 +85,24 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[lints.rust]
+ambiguous_negative_literals = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+disallowed_script_idents = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_doc = "warn"

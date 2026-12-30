@@ -1,11 +1,11 @@
-//! Environment mutation is tested only in fresh, single-threaded child processes.
+//! Environment-driven CDP launch gates are tested in fresh child processes.
 
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::Command;
 use std::time::Duration;
-use tauri_plugin_sbrs_automation::cdp::{CdpStealthConfig, enabled_port};
+use tauri_plugin_sbrs_automation::cdp::{CdpStealthConfig, WEBVIEW2_ARGS_ENV, enabled_port};
 use tauri_plugin_sbrs_automation::webdriver::{Bridge, Driver, WebDriverError};
 
 #[path = "support/devtools.rs"]
@@ -23,13 +23,13 @@ fn main() {
         probe();
         return;
     }
-    let exe = std::env::current_exe().unwrap();
+    let exe = std::env::current_exe().expect("resolve current test binary path");
     let run = |gate: Option<&str>, port: Option<&str>, webview2: &OsStr, expect: &str| {
         let mut command = Command::new(&exe);
         command
             .arg("probe")
             .env("SBRS_CDP_TEST_EXPECT", expect)
-            .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", webview2)
+            .env(WEBVIEW2_ARGS_ENV, webview2)
             .env_remove("SBRS_AUTOMATION")
             .env_remove("SBRS_CDP_PORT")
             .env_remove("SBRS_CDP_TEST_PORT");
@@ -41,7 +41,7 @@ fn main() {
                 .env("SBRS_CDP_PORT", port)
                 .env("SBRS_CDP_TEST_PORT", port);
         }
-        let output = command.output().unwrap();
+        let output = command.output().expect("spawn cdp_env probe child process");
         assert!(
             output.status.success(),
             "gate {gate:?}, port {port:?}, WebView2 {webview2:?}, expecting {expect}: {}",
@@ -56,8 +56,12 @@ fn main() {
         run(Some("1"), Some(port), fr, "auto");
     }
     run(Some("1"), None, fr, "auto");
-    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let taken_port = taken.local_addr().unwrap().port().to_string();
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied loopback port");
+    let taken_port = taken
+        .local_addr()
+        .expect("read occupied loopback port address")
+        .port()
+        .to_string();
     run(Some("1"), Some(&taken_port), fr, "taken");
     drop(taken);
     run(Some("1"), Some("9333"), fr, "inherited");
@@ -94,16 +98,14 @@ fn main() {
 }
 
 fn probe() {
-    let expect = std::env::var("SBRS_CDP_TEST_EXPECT").unwrap();
+    let expect = std::env::var("SBRS_CDP_TEST_EXPECT").expect("SBRS_CDP_TEST_EXPECT is set");
     let exported = std::env::var("SBRS_CDP_PORT").ok();
-    let initial = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let initial = std::env::var_os(WEBVIEW2_ARGS_ENV);
     let config = CdpStealthConfig::default();
-    let args = if expect == "inherited" {
-        Vec::new()
+    let webview2 = if expect == "inherited" {
+        None
     } else {
-        // SAFETY: this harness-free child has started no threads or runtime;
-        // nothing else can be accessing the process environment.
-        unsafe { config.apply_env() }
+        config.webview2_args()
     };
     let port = enabled_port();
     let driver = match port {
@@ -112,6 +114,11 @@ fn probe() {
     };
     let ask = || driver.handle("GET", "/env-test/cdp", None, b"").body;
     assert_eq!(std::env::var("SBRS_CDP_PORT").ok(), exported);
+    assert_eq!(
+        std::env::var_os(WEBVIEW2_ARGS_ENV),
+        initial,
+        "webview2_args must never mutate process environment variables"
+    );
     let direct = if expect == "inherited" {
         Vec::new()
     } else {
@@ -126,18 +133,16 @@ fn probe() {
     if !matches!(expect.as_str(), "on" | "auto") {
         // `gated`: automation is off, so no switch is produced at all.
         // `taken`: the port asked for is in use, so nothing is enabled.
-        // `refused`: the environment already holds a reserved switch, so
-        // `apply_env` leaves it alone, though the arguments could be built.
+        // `refused`: the environment already holds a reserved switch or
+        // non-Unicode bytes, so `webview2_args` returns `None`, though direct
+        // CEF arguments could still be built.
         // `inherited`: SBRS_CDP_PORT is set, but nothing here enabled a port.
         assert_eq!(direct.is_empty(), expect != "refused", "{direct:?}");
-        assert!(args.is_empty(), "{args:?}");
+        assert!(webview2.is_none(), "{webview2:?}");
         assert_eq!(port, None);
         assert_eq!(own.is_some(), expect == "refused", "{own:?}");
 
-        assert_eq!(
-            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default(),
-            initial
-        );
+        assert_eq!(std::env::var_os(WEBVIEW2_ARGS_ENV), initial);
         assert_eq!(
             ask(),
             json!({ "value": {
@@ -146,17 +151,20 @@ fn probe() {
         );
         return;
     }
+    let webview2 = webview2.expect("webview2_args should produce merged arguments");
+    assert_eq!(webview2.env_name(), WEBVIEW2_ARGS_ENV);
+    let args = webview2.args().to_vec();
     let chosen = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--remote-debugging-port="))
         .and_then(|port| port.parse::<u16>().ok())
-        .unwrap();
+        .expect("generated flags should contain --remote-debugging-port=<u16>");
     assert_ne!(chosen, 0);
     if expect == "on" {
         let asked: u16 = std::env::var("SBRS_CDP_TEST_PORT")
-            .unwrap()
+            .expect("SBRS_CDP_TEST_PORT is set")
             .parse()
-            .unwrap();
+            .expect("SBRS_CDP_TEST_PORT is a valid u16");
         assert_eq!(chosen, asked);
     }
     for args in [&direct, &args] {
@@ -166,9 +174,14 @@ fn probe() {
     assert_eq!(port, Some(chosen));
     assert_eq!(own, Some(chosen));
 
-    let appended = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap();
-    assert!(appended.starts_with(&initial));
-    assert!(appended.contains("--remote-debugging-address=127.0.0.1"));
+    let initial_str = initial
+        .as_deref()
+        .and_then(OsStr::to_str)
+        .expect("initial WebView2 env var is valid UTF-8");
+    let merged = webview2.env_value();
+    assert!(merged.starts_with(initial_str));
+    assert!(merged.contains("--remote-debugging-address=127.0.0.1"));
+    assert!(merged.contains(&format!("--remote-debugging-port={chosen}")));
     assert_eq!(
         ask(),
         json!({ "value": {

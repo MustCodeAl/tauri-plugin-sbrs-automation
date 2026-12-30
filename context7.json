@@ -1,0 +1,40 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "tauri-plugin-sbrs-automation",
+  "description": "Tauri v3 plugin providing an in-app W3C WebDriver endpoint, optional Chromium CDP launch helpers, and optional seleniumbase-rs stealth integration for driving real Tauri windows on macOS (WKWebView), Windows (WebView2), and Linux (WebKitGTK).",
+  "branch": "main",
+  "folders": [
+    "src",
+    "examples/tauri-profile-manager"
+  ],
+  "excludeFolders": [
+    "node_modules",
+    "target",
+    "examples/tauri-profile-manager/src-tauri/target",
+    "examples/tauri-profile-manager/src-tauri/icons",
+    ".github",
+    ".claude"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE",
+    "Cargo.lock",
+    "bun.lock",
+    "examples/tauri-profile-manager/package-lock.json",
+    "examples/tauri-profile-manager/src-tauri/Cargo.lock",
+    "src/bridge.js",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "COPILOT.md",
+    "GEMINI.md"
+  ],
+  "rules": [
+    "Register the plugin with tauri_plugin_sbrs_automation::init() and grant the sbrs-automation:default permission in a capability file (ideally gated behind an e2e Cargo feature so release builds exclude it).",
+    "Default build has zero seleniumbase-rs dependencies and works on macOS, Windows, and Linux; enable feature `cdp` for Chromium launch flags or feature `stealth` for seleniumbase-rs fingerprint stealth over CEF/WebView2.",
+    "Every WebDriver URL starts with /<token> (SBRS_AUTOMATION_TOKEN or generated at startup) on 127.0.0.1:SBRS_AUTOMATION_PORT (default 4445). Requests with an Origin header are refused with 403.",
+    "One WebDriver session is active at a time: GET /status reports ready: false while active and POST /session returns session not created until DELETE /session/{id} ends the session.",
+    "Window handles are returned in deterministic sorted order; GET /window defaults to `main` (or the first sorted open window), returns `no such window` when zero windows exist, and POST /window switches the active window.",
+    "src/bridge.js is generated from src/bridge.ts via `bun run bridge` (scripts/bridge.mjs); tests/bridge_js.rs verifies the SHA-256 header matches src/bridge.ts and runs tests/bridge.test.mjs under Node.js.",
+    "Minimum Rust version is 1.101 (edition 2024); matching git URLs and release tags (`v0.19.1` for seleniumbase-rs and `v0.19.0` for seleniumbase-rs-stealth) are kept synchronized between Cargo.toml and examples/tauri-profile-manager/src-tauri/Cargo.toml (verified by tests/manifest.rs)."
+  ]
+}

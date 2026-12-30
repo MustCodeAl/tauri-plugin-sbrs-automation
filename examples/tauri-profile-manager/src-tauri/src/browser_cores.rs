@@ -4,12 +4,56 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use seleniumbase_rs::Browser;
+use seleniumbase_rs::browser::binaries::{self, Platform};
+use seleniumbase_rs::undetected::patcher::find_system_chrome;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncWriteExt as _, BufWriter};
 
 const MANIFEST_FILE: &str = "core.json";
+
+/// Browser kinds probed when discovering system-installed browser cores.
+///
+/// `Chromium` precedes `Chrome` so a system that only has Chromium installed
+/// claims its canonical path as `system-chromium` before `find_system_chrome`
+/// falls back to Chromium.
+const SYSTEM_BROWSERS: [Browser; 9] = [
+    Browser::Chromium,
+    Browser::Chrome,
+    Browser::Edge,
+    Browser::Firefox,
+    Browser::Brave,
+    Browser::Opera,
+    Browser::Vivaldi,
+    Browser::Comet,
+    Browser::Safari,
+];
 const CORE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+static DOWNLOAD_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
+    seleniumbase_rs::install_tls_provider();
+    match reqwest::Client::builder()
+        .timeout(CORE_DOWNLOAD_TIMEOUT)
+        .build()
+    {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to initialize shared browser core download client");
+            None
+        }
+    }
+});
+
+async fn remove_partial_download(path: &Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), error = %error, "failed to remove incomplete browser core download");
+    }
+}
 
 /// Origin of a discovered browser core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,16 +192,21 @@ pub fn validate_core_id(id: &str) -> Result<&str, BrowserCoreError> {
     Ok(trimmed)
 }
 
-/// Scans standard OS locations and `PATH` for locally installed browser executables.
+/// Scans standard OS locations and `PATH` for locally installed browser executables
+/// using [`seleniumbase_rs::browser::binaries`] (and [`find_system_chrome`] for Chrome).
 pub fn discover_system_cores() -> Vec<BrowserCore> {
     let mut found = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut seen_ids = HashSet::new();
 
-    for (base_id, kind, candidates) in system_candidates() {
+    for (browser, candidates) in
+        system_candidates_for(Platform::current(), &|name| std::env::var(name).ok())
+    {
+        let kind = browser.as_str();
+        let base_id = format!("system-{kind}");
         for path in candidates {
             try_push_system_core(
-                base_id,
+                &base_id,
                 kind,
                 &path,
                 &mut seen_paths,
@@ -167,29 +216,54 @@ pub fn discover_system_cores() -> Vec<BrowserCore> {
         }
     }
 
+    for browser in SYSTEM_BROWSERS {
+        let kind = browser.as_str();
+        let base_id = format!("system-{kind}");
+        if let Some(located) = binaries::locate(browser) {
+            try_push_system_core(
+                &base_id,
+                kind,
+                &located,
+                &mut seen_paths,
+                &mut seen_ids,
+                &mut found,
+            );
+        }
+    }
+
     if let Some(path_var) = std::env::var_os("PATH") {
-        let bin_names = [
-            ("system-chrome", "chrome", "google-chrome"),
-            ("system-chromium", "chromium", "chromium"),
-            ("system-chromium-browser", "chromium", "chromium-browser"),
-            ("system-edge", "edge", "msedge"),
-            ("system-firefox", "firefox", "firefox"),
-            ("system-brave", "brave", "brave-browser"),
-            ("system-brave-alt", "brave", "brave"),
-        ];
         for dir in std::env::split_paths(&path_var) {
-            for (base_id, kind, bin) in bin_names {
-                let candidate = dir.join(bin);
-                try_push_system_core(
-                    base_id,
-                    kind,
-                    &candidate,
-                    &mut seen_paths,
-                    &mut seen_ids,
-                    &mut found,
-                );
+            for browser in SYSTEM_BROWSERS {
+                let kind = browser.as_str();
+                let base_id = format!("system-{kind}");
+                for bin in binaries::path_names(browser) {
+                    let candidate = dir.join(bin);
+                    try_push_system_core(
+                        &base_id,
+                        kind,
+                        &candidate,
+                        &mut seen_paths,
+                        &mut seen_ids,
+                        &mut found,
+                    );
+                }
             }
         }
+    }
+
+    // `seleniumbase_rs::browser::binaries` does not yet include `Browser::Chrome`
+    // in `install_locations`/`path_names`, so probe via `find_system_chrome()`.
+    // Probing after `Browser::Chromium` ensures a Chromium-only host keeps the
+    // canonical path labeled as `system-chromium` via `seen_paths` deduplication.
+    if let Some(chrome) = find_system_chrome() {
+        try_push_system_core(
+            "system-chrome",
+            Browser::Chrome.as_str(),
+            &chrome,
+            &mut seen_paths,
+            &mut seen_ids,
+            &mut found,
+        );
     }
 
     found.sort_by(|a, b| a.id.cmp(&b.id));
@@ -246,122 +320,18 @@ fn try_push_system_core(
     });
 }
 
-fn system_candidates() -> Vec<(&'static str, &'static str, Vec<PathBuf>)> {
-    #[cfg(target_os = "macos")]
-    {
-        vec![
-            (
-                "system-chrome",
-                "chrome",
-                vec![PathBuf::from(
-                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                )],
-            ),
-            (
-                "system-chromium",
-                "chromium",
-                vec![PathBuf::from(
-                    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-                )],
-            ),
-            (
-                "system-edge",
-                "edge",
-                vec![PathBuf::from(
-                    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-                )],
-            ),
-            (
-                "system-firefox",
-                "firefox",
-                vec![PathBuf::from(
-                    "/Applications/Firefox.app/Contents/MacOS/firefox",
-                )],
-            ),
-            (
-                "system-brave",
-                "brave",
-                vec![PathBuf::from(
-                    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-                )],
-            ),
-        ]
-    }
-    #[cfg(target_os = "linux")]
-    {
-        vec![
-            (
-                "system-chrome",
-                "chrome",
-                vec![
-                    PathBuf::from("/usr/bin/google-chrome"),
-                    PathBuf::from("/usr/bin/google-chrome-stable"),
-                    PathBuf::from("/opt/google/chrome/chrome"),
-                ],
-            ),
-            (
-                "system-chromium",
-                "chromium",
-                vec![
-                    PathBuf::from("/usr/bin/chromium"),
-                    PathBuf::from("/usr/bin/chromium-browser"),
-                    PathBuf::from("/snap/bin/chromium"),
-                ],
-            ),
-            (
-                "system-edge",
-                "edge",
-                vec![
-                    PathBuf::from("/usr/bin/microsoft-edge"),
-                    PathBuf::from("/usr/bin/microsoft-edge-stable"),
-                ],
-            ),
-            (
-                "system-firefox",
-                "firefox",
-                vec![
-                    PathBuf::from("/usr/bin/firefox"),
-                    PathBuf::from("/snap/bin/firefox"),
-                ],
-            ),
-            (
-                "system-brave",
-                "brave",
-                vec![
-                    PathBuf::from("/usr/bin/brave-browser"),
-                    PathBuf::from("/usr/bin/brave"),
-                ],
-            ),
-        ]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut out = Vec::new();
-        let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from)
-            .collect();
-        let mut chrome = Vec::new();
-        let mut edge = Vec::new();
-        let mut firefox = Vec::new();
-        let mut brave = Vec::new();
-        for root in &roots {
-            chrome.push(root.join(r"Google\Chrome\Application\chrome.exe"));
-            edge.push(root.join(r"Microsoft\Edge\Application\msedge.exe"));
-            firefox.push(root.join(r"Mozilla Firefox\firefox.exe"));
-            brave.push(root.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
-        }
-        out.push(("system-chrome", "chrome", chrome));
-        out.push(("system-edge", "edge", edge));
-        out.push(("system-firefox", "firefox", firefox));
-        out.push(("system-brave", "brave", brave));
-        out
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        Vec::new()
-    }
+fn system_candidates_for(
+    platform: Option<Platform>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(Browser, Vec<PathBuf>)> {
+    let Some(platform) = platform else {
+        return Vec::new();
+    };
+    SYSTEM_BROWSERS
+        .into_iter()
+        .map(|browser| (browser, binaries::install_locations(browser, platform, env)))
+        .filter(|(_, paths)| !paths.is_empty())
+        .collect()
 }
 
 /// Lists valid managed cores registered or installed under `cores_dir`.
@@ -399,6 +369,39 @@ pub async fn list_managed_cores(cores_dir: &Path) -> Result<Vec<BrowserCore>, Br
     }
     cores.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(cores)
+}
+
+/// Resolves a browser core identifier against managed cores under `cores_dir`
+/// and discovered system browser cores.
+///
+/// # Errors
+///
+/// Returns [`BrowserCoreError::InvalidId`] if `core_id` is invalid,
+/// [`BrowserCoreError::NotFound`] if no executable core matches `core_id`,
+/// or [`BrowserCoreError::Io`] / [`BrowserCoreError::Serde`] if reading `cores_dir` fails.
+pub async fn resolve_core_executable(
+    cores_dir: Option<&Path>,
+    core_id: &str,
+) -> Result<BrowserCore, BrowserCoreError> {
+    let id = validate_core_id(core_id)?;
+    if let Some(dir) = cores_dir
+        && let Some(core) = list_managed_cores(dir)
+            .await?
+            .into_iter()
+            .find(|core| core.id == id)
+    {
+        return Ok(core);
+    }
+    if let Some(core) = discover_system_cores_async()
+        .await
+        .into_iter()
+        .find(|core| core.id == id)
+    {
+        return Ok(core);
+    }
+    Err(BrowserCoreError::NotFound(format!(
+        "Browser core {id:?} was not found"
+    )))
 }
 
 /// Registers and validates an existing local browser core binary under `cores_dir/<id>`.
@@ -468,27 +471,54 @@ pub async fn download_core(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(CORE_DOWNLOAD_TIMEOUT)
-        .build()?;
-    let response = client.get(parsed.clone()).send().await?;
+    let owned_client;
+    let client = match DOWNLOAD_CLIENT.as_ref() {
+        Some(shared) => shared,
+        None => {
+            seleniumbase_rs::install_tls_provider();
+            owned_client = reqwest::Client::builder()
+                .timeout(CORE_DOWNLOAD_TIMEOUT)
+                .build()?;
+            &owned_client
+        }
+    };
+    let mut response = client.get(parsed.clone()).send().await?;
     if !response.status().is_success() {
         return Err(BrowserCoreError::BadStatus {
             status: response.status().as_u16(),
         });
-    }
-    let bytes = response.bytes().await?;
-    if bytes.is_empty() {
-        return Err(BrowserCoreError::Unavailable(
-            "Downloaded browser core payload is empty".to_owned(),
-        ));
     }
 
     let target_dir = cores_dir.join(id);
     tokio::fs::create_dir_all(&target_dir).await?;
     let file_name = sanitized_download_filename(&parsed, id);
     let binary_path = target_dir.join(file_name);
-    tokio::fs::write(&binary_path, &bytes).await?;
+    let file = tokio::fs::File::create(&binary_path).await?;
+    let mut writer = BufWriter::new(file);
+    let mut total_bytes = 0usize;
+    let stream_result: Result<(), BrowserCoreError> = async {
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.is_empty() {
+                continue;
+            }
+            writer.write_all(&chunk).await?;
+            total_bytes = total_bytes.saturating_add(chunk.len());
+        }
+        writer.flush().await?;
+        Ok(())
+    }
+    .await;
+    drop(writer);
+    if let Err(error) = stream_result {
+        remove_partial_download(&binary_path).await;
+        return Err(error);
+    }
+    if total_bytes == 0 {
+        remove_partial_download(&binary_path).await;
+        return Err(BrowserCoreError::Unavailable(
+            "Downloaded browser core payload is empty".to_owned(),
+        ));
+    }
     set_executable(&binary_path).await?;
     let canonical = tokio::fs::canonicalize(&binary_path).await?;
 
@@ -566,7 +596,8 @@ fn resolve_kind(kind: Option<&str>, id: &str) -> String {
         return kind.to_ascii_lowercase();
     }
     let lower = id.to_ascii_lowercase();
-    for known in ["chrome", "chromium", "edge", "firefox", "brave"] {
+    for browser in SYSTEM_BROWSERS {
+        let known = browser.as_str();
         if lower.contains(known) {
             return known.to_owned();
         }
@@ -763,5 +794,77 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BrowserCoreError::Http(_)), "{err}");
+    }
+
+    #[test]
+    fn system_candidates_delegate_to_seleniumbase_binaries() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let win_env = |name: &str| -> Option<String> {
+            match name {
+                "LOCALAPPDATA" => Some(r"C:\Users\demo\AppData\Local".to_owned()),
+                "PROGRAMFILES" => Some(r"C:\Program Files".to_owned()),
+                _ => None,
+            }
+        };
+        let no_env_fn: &dyn Fn(&str) -> Option<String> = &no_env;
+        let win_env_fn: &dyn Fn(&str) -> Option<String> = &win_env;
+
+        for (platform, env) in [
+            (Platform::MacOs, no_env_fn),
+            (Platform::Linux, no_env_fn),
+            (Platform::Windows, win_env_fn),
+        ] {
+            let candidates = system_candidates_for(Some(platform), env);
+            let kinds: HashSet<&str> = candidates
+                .iter()
+                .map(|(browser, _)| browser.as_str())
+                .collect();
+            for expected in [
+                "chromium", "edge", "firefox", "brave", "opera", "vivaldi", "comet",
+            ] {
+                assert!(
+                    kinds.contains(expected),
+                    "expected {expected} on {platform:?}: {kinds:?}"
+                );
+            }
+            if platform == Platform::Linux {
+                let has_flatpak = candidates
+                    .iter()
+                    .flat_map(|(_, paths)| paths.iter())
+                    .any(|path| path.to_string_lossy().contains("flatpak"));
+                assert!(has_flatpak, "Linux candidates should inherit Flatpak paths");
+            }
+        }
+        assert!(system_candidates_for(None, &no_env).is_empty());
+        assert_eq!(resolve_kind(None, "custom-opera-gx"), "opera");
+        assert_eq!(resolve_kind(None, "vivaldi-snapshot"), "vivaldi");
+        assert_eq!(resolve_kind(None, "safari-tp"), "safari");
+    }
+
+    #[tokio::test]
+    async fn resolve_core_executable_finds_managed_core_and_rejects_bad_or_missing_ids() {
+        let root = tempfile::tempdir().expect("create tempdir for core resolution test");
+        let cores_dir = root.path().join("browser_cores");
+        let bin = create_fake_executable(root.path(), "mock-vivaldi");
+
+        let registered =
+            register_local_core(&cores_dir, &[], "managed-vivaldi", Some("vivaldi"), &bin)
+                .await
+                .expect("register managed core");
+        let resolved = resolve_core_executable(Some(&cores_dir), "managed-vivaldi")
+            .await
+            .expect("resolve registered managed core");
+        assert_eq!(resolved.path, registered.path);
+        assert_eq!(resolved.kind, "vivaldi");
+
+        let invalid = resolve_core_executable(Some(&cores_dir), "../escape")
+            .await
+            .expect_err("traversal core id should fail");
+        assert!(matches!(invalid, BrowserCoreError::InvalidId(_)));
+
+        let missing = resolve_core_executable(Some(&cores_dir), "does-not-exist")
+            .await
+            .expect_err("unknown core id should fail");
+        assert!(matches!(missing, BrowserCoreError::NotFound(_)));
     }
 }

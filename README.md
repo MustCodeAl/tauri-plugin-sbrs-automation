@@ -55,7 +55,9 @@ everywhere.
 > Not served: cookies, shadow roots, and opening or closing windows
 > (`unknown command`); screenshots on Windows and Linux, wheel input, pen
 > and touch pointers (`unsupported operation`); cross-origin frames (`no such
-> frame`). The endpoint drives one window, `main` (or the only one). Cookies
+> frame`). The endpoint defaults to `main` (or the first window in sorted label
+> order) and supports switching windows via `GET /window`, `GET /window/handles`,
+> and `POST /window`. Cookies
 > are left out on purpose: on macOS the app's page is `tauri://localhost`,
 > where WKWebView keeps no cookies at all (`document.cookie` reads back empty
 > after a write).
@@ -139,22 +141,24 @@ unchanged.
 > reachable by every process on the machine. Keep it **off in release
 > builds**: put the `cdp` feature behind the same Cargo feature as the plugin,
 > and never turn the gate on for a shipped app. The launch settings produce no
-> debugging switch (`chromium_args()` is empty, `apply_env()` does nothing)
+> debugging switch (`chromium_args()` is empty, `webview2_args()` returns `None`)
 > unless the automation gate is on: a debug build, or `SBRS_AUTOMATION` set to
 > `1`, `true` or `on`.
 
 Set it up before Tauri starts:
 
-- **WebView2** (Windows): call `unsafe { CdpStealthConfig::default().apply_env() }`
-  at the start of `main`, before any thread. It appends the switches to
-  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`, which WebView2 reads when it creates
-  its environment, so it has to be set before the first webview exists
+- **WebView2** (Windows): call `CdpStealthConfig::default().webview2_args()`
+  (or `webview2_args_with_existing(existing)` when you pass existing arguments
+  explicitly). It returns `Option<WebView2Args>` without mutating the process
+  environment: pass `args.env_value()` to Tauri's
+  `WebviewWindowBuilder::additional_browser_args` or to a child process via
+  `Command::env(args.env_name(), args.env_value())`
   ([Microsoft's docs](https://learn.microsoft.com/en-us/microsoft-edge/webview2/how-to/remote-debugging-desktop)).
-  The variable therefore stays in the environment, and a child process you
-  start inherits the debugging switches: remove it for a child that must not
-  have a debugger (`Command::env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")`).
-  `apply_env` refuses (does nothing, returns nothing) when the variable
-  already holds a `--remote-debugging-*`, `--remote-allow-origins` or
+  If your own `main()` sets `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` before
+  starting threads, remember to remove it for any child process that must not
+  inherit debugging switches (`Command::env_remove(WEBVIEW2_ARGS_ENV)`).
+  `webview2_args` returns `None` when the variable already holds a
+  `--remote-debugging-*`, `--remote-allow-origins` or
   `--edge-webview-switches` switch, in any case and with any prefix (`--`,
   `-`, `/`), or text that is not Unicode.
 - **CEF**: pass `CdpStealthConfig::default().chromium_args()` to Chromium's
@@ -166,7 +170,7 @@ Set it up before Tauri starts:
 
 Either way the plugin reads, once when it starts, the port the launch
 settings enabled in this process. It never reads it from the environment of a
-parent process, and `apply_env` exports nothing but the WebView2 variable.
+parent process, and `webview2_args` never mutates process environment variables.
 
 | Setting | Behaviour |
 |---|---|
@@ -209,8 +213,8 @@ webview's own channels, inside the app's process.
 tauri-plugin-sbrs-automation = { git = "https://github.com/MustCodeAl/tauri-plugin-sbrs-automation", features = ["stealth"] }
 ```
 
-The feature brings the seleniumbase-rs library (from git, tracking `main`; the
-lockfile holds the commit, about 90 packages). The whole plugin needs **Rust 1.101**,
+The feature brings the seleniumbase-rs library (from git, pinned to release tags
+`v0.19.1` / `v0.19.0`; the lockfile holds the exact commits). The whole plugin needs **Rust 1.101**,
 the library's minimum and the newest stable. A git dependency also keeps the plugin off crates.io.
 
 A fingerprint's `StealthPlan` has two parts, and each webview takes what it
@@ -352,12 +356,12 @@ Every path starts with `/<token>`; session commands with
 
 | Command | Endpoint | Notes |
 |---|---|---|
-| Status | `GET /status` | |
-| New and delete session | `POST /session`, `DELETE /session/{id}` | One session at a time. A new session starts in the top page, with no dialog answer or input held from the last one. |
+| Status | `GET /status` | Reports `ready: true` when idle and `ready: false` while a session is active. |
+| New and delete session | `POST /session`, `DELETE /session/{id}` | One session at a time (`POST /session` returns `session not created` while a session is active). A new session starts in the top page, with no dialog answer or input held from the last one. |
 | Timeouts | `GET`, `POST /timeouts` | `script`, `pageLoad`, `implicit` (finding looks again until it is over). |
 | Navigation | `POST /url`, `GET /url`, `GET /title`, `POST /back`, `/forward`, `/refresh` | Waits for the new page to load. |
 | Page source | `GET /source` | Of the current frame. |
-| Window | `GET /window`, `/window/handles`, `POST /window`, `GET`/`POST /window/rect`, `POST /window/maximize`, `/minimize`, `/fullscreen` | One window, `main`. Each change waits for the window (see below). |
+| Window | `GET /window`, `/window/handles`, `POST /window`, `GET`/`POST /window/rect`, `POST /window/maximize`, `/minimize`, `/fullscreen` | Defaults to `main` (or first sorted handle); `GET /window/handles` returns sorted open handles (`[]` when none exist) and `POST /window` switches the active window. Each change waits for the window (see below). |
 | Frames | `POST /frame`, `POST /frame/parent` | Same-origin frames only (see below). |
 | Find elements | `POST /element`, `/elements`, `/element/{id}/element`, `/element/{id}/elements`, `GET /element/active` | CSS, XPath, link text, partial link text, tag name. |
 | Element state | `GET /element/{id}/text`, `/name`, `/rect`, `/enabled`, `/selected`, `/displayed`, `/attribute/{name}`, `/property/{name}`, `/css/{name}` | |

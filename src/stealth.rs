@@ -35,10 +35,15 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 
 use serde_json::{Value, json};
 use tauri::{Manager, Runtime};
+
+use crate::lock_unpoisoned;
 
 pub use seleniumbase_rs::sb_cdp::{
     Browser, CdpInbox, CdpRequest, CdpTransport, Interception, Page, Rule, TransportError,
@@ -108,8 +113,9 @@ impl DevToolsChannel {
         &self.browser
     }
 
-    /// Sends `plan`'s overrides to the webview's page, in order, each after
-    /// the answer to the one before.
+    /// Sends `plan`'s overrides to the webview's page, completing
+    /// `Network.enable` first (when present) and then pipelining the remaining
+    /// independent overrides concurrently.
     ///
     /// The init script is not among them: give it to the webview while it is
     /// built ([`StealthScriptExt::stealth_script`]). The overrides last as long
@@ -120,13 +126,27 @@ impl DevToolsChannel {
     /// # Errors
     ///
     /// [`ErrorKind::CdpDriver`] naming the command the webview refused
-    /// (the ones before it stay applied), or
+    /// (any already-applied commands remain active), or
     /// [`ErrorKind::BrowserDisconnected`] when the channel is gone.
     pub async fn apply(&self, plan: &StealthPlan) -> Result<(), SeleniumBaseError> {
+        let mut pending = Vec::new();
         for (method, params) in plan.overrides() {
-            self.browser.execute(method, params.clone()).await?;
+            if method == "Network.enable" {
+                self.browser.execute(method, params.clone()).await?;
+            } else {
+                pending.push((method, params));
+            }
         }
-        Ok(())
+        let concurrent: Vec<_> = pending
+            .into_iter()
+            .map(|(method, params)| async move {
+                self.browser
+                    .execute(method, params.clone())
+                    .await
+                    .map(|_| ())
+            })
+            .collect();
+        try_join_all_unit(concurrent).await
     }
 
     /// The webview's page as a seleniumbase-rs [`Page`], to drive it.
@@ -187,6 +207,39 @@ impl DevToolsChannel {
     pub fn close(&self) {
         self.inbox.close();
     }
+}
+
+async fn try_join_all_unit<F>(futures: Vec<F>) -> Result<(), SeleniumBaseError>
+where
+    F: Future<Output = Result<(), SeleniumBaseError>>,
+{
+    let mut slots: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|fut| Some(Box::pin(fut))).collect();
+    let mut remaining = slots.len();
+    if remaining == 0 {
+        return Ok(());
+    }
+    poll_fn(|cx| {
+        for slot in &mut slots {
+            let Some(fut) = slot.as_mut() else {
+                continue;
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    *slot = None;
+                    remaining -= 1;
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {}
+            }
+        }
+        if remaining == 0 {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 #[derive(Debug)]
@@ -260,14 +313,6 @@ fn event_params(params: &[u8]) -> Value {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "centralized single-operation lock helper so a panicking DevTools observer cannot poison channel state"
-)]
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 pub mod cef {
     //! The in-process DevTools channel of a CEF webview (Tauri's
     //! `tauri-runtime-cef`): `send_dev_tools_message` out,
@@ -305,7 +350,7 @@ pub mod cef {
 
     use super::{
         Arc, CdpInbox, CdpRequest, DevToolsChannel, HashMap, Mutex, OutcomeError, TransportError,
-        event_params, lock, outcome,
+        event_params, lock_unpoisoned, outcome,
     };
 
     /// Initial byte capacity for a serialized DevTools command frame.
@@ -353,9 +398,9 @@ pub mod cef {
                 let native = allocate_id()?;
                 let encoded = encode_message(native, &request)?;
                 // Insert before sending because CEF may deliver the response before `send` returns.
-                lock(&in_flight).insert(native, request.id);
+                lock_unpoisoned(&in_flight).insert(native, request.id);
                 send(&encoded).inspect_err(|_refused| {
-                    lock(&in_flight).remove(&native);
+                    lock_unpoisoned(&in_flight).remove(&native);
                 })
             });
         let observer = Observer {
@@ -380,7 +425,7 @@ pub mod cef {
         /// result for an id this channel did not allocate answers someone
         /// else's request and is ignored.
         pub fn method_result(&self, message_id: i32, success: bool, result: &[u8]) {
-            let ours = lock(&self.ids).remove(&message_id);
+            let ours = lock_unpoisoned(&self.ids).remove(&message_id);
             if let Some(id) = ours {
                 self.inbox.respond(
                     id,
@@ -557,7 +602,7 @@ mod tests {
         let log = Arc::clone(&sent);
         let (channel, observer) = cef::channel(
             move |message: &[u8]| {
-                lock(&log).push(serde_json::from_slice(message)?);
+                lock_unpoisoned(&log).push(serde_json::from_slice(message)?);
                 Ok(())
             },
             move || Ok(i32::try_from(next.fetch_add(1, Ordering::SeqCst))?),
@@ -573,12 +618,12 @@ mod tests {
         /// Waits until `count` messages were sent, and returns them.
         async fn sent(&self, count: usize) -> Vec<Value> {
             for _ in 0..200 {
-                if lock(&self.sent).len() >= count {
+                if lock_unpoisoned(&self.sent).len() >= count {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            lock(&self.sent).clone()
+            lock_unpoisoned(&self.sent).clone()
         }
     }
 
@@ -652,7 +697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_sends_the_overrides_in_order_one_answer_at_a_time() {
+    async fn apply_enables_network_first_then_pipelines_remaining_overrides() {
         let cef = fake_cef();
         let plan = plan();
         let expected: Vec<(String, Value)> = plan
@@ -665,19 +710,33 @@ mod tests {
             tokio::spawn(async move { channel.apply(&plan).await })
         };
 
-        for (index, _) in expected.iter().enumerate() {
-            let sent = cef.sent(index + 1).await;
-            assert_eq!(sent.len(), index + 1, "the next waits for this answer");
-            let id = i32::try_from(1000 + index).unwrap();
+        // `Network.enable` completes alone before remaining overrides are dispatched.
+        let first = cef.sent(1).await;
+        assert_eq!(
+            first.len(),
+            1,
+            "remaining overrides must wait for Network.enable"
+        );
+        assert_eq!(first[0]["method"], "Network.enable");
+        cef.observer.method_result(1000, true, b"{}");
+
+        // Remaining overrides are pipelined concurrently without waiting one-by-one.
+        let sent_all = cef.sent(expected.len()).await;
+        assert_eq!(sent_all.len(), expected.len());
+        for index in (1..expected.len()).rev() {
+            let id = i32::try_from(1000 + index).expect("id fits i32");
             cef.observer.method_result(id, true, b"{}");
         }
-        applying.await.unwrap().unwrap();
+        applying.await.expect("task joins").expect("apply succeeds");
 
-        let sent: Vec<(String, Value)> = lock(&cef.sent)
+        let sent: Vec<(String, Value)> = lock_unpoisoned(&cef.sent)
             .iter()
             .map(|message| {
                 (
-                    message["method"].as_str().unwrap().to_owned(),
+                    message["method"]
+                        .as_str()
+                        .expect("method string")
+                        .to_owned(),
                     message["params"].clone(),
                 )
             })
@@ -694,6 +753,40 @@ mod tests {
                     && params.get("userAgentMetadata").is_some()),
             "the user agent comes with its Client Hints"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_pipelined_override_propagates_its_error() {
+        let cef = fake_cef();
+        let plan = plan();
+        let expected_len = plan.overrides().len();
+        let applying = {
+            let channel = cef.channel.clone();
+            tokio::spawn(async move { channel.apply(&plan).await })
+        };
+
+        cef.sent(1).await;
+        cef.observer.method_result(1000, true, b"{}");
+
+        let sent_all = cef.sent(expected_len).await;
+        assert_eq!(sent_all.len(), expected_len);
+        let refused_method = sent_all[1]["method"]
+            .as_str()
+            .expect("method string")
+            .to_owned();
+        cef.observer.method_result(
+            1001,
+            false,
+            br#"{"message":"override rejected by runtime"}"#,
+        );
+
+        let error = applying
+            .await
+            .expect("task joins")
+            .expect_err("refused pipelined override must error")
+            .to_string();
+        assert!(error.contains(&refused_method), "{error}");
+        assert!(error.contains("override rejected by runtime"), "{error}");
     }
 
     #[tokio::test]
@@ -715,7 +808,11 @@ mod tests {
         let error = applying.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("Network.enable"), "{error}");
         assert_eq!(first[0]["method"], "Network.enable");
-        assert_eq!(lock(&cef.sent).len(), 1, "nothing after the refused one");
+        assert_eq!(
+            lock_unpoisoned(&cef.sent).len(),
+            1,
+            "nothing after the refused one"
+        );
     }
 
     #[tokio::test]
@@ -726,7 +823,7 @@ mod tests {
         let agent = tokio::spawn(async move {
             let mut answered = 0;
             loop {
-                let pending: Vec<Value> = lock(&sent)[answered..].to_vec();
+                let pending: Vec<Value> = lock_unpoisoned(&sent)[answered..].to_vec();
                 for message in pending {
                     let id = i32::try_from(message["id"].as_i64().unwrap()).unwrap();
                     if message["method"] == "Page.navigate" {
@@ -749,7 +846,7 @@ mod tests {
         agent.abort();
 
         assert!(
-            lock(&cef.sent)
+            lock_unpoisoned(&cef.sent)
                 .iter()
                 .all(|message| message.get("sessionId").is_none())
         );
@@ -796,7 +893,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<webview2::Call>::new()));
         let queue = Arc::clone(&calls);
         let channel = webview2::channel(move |call| {
-            lock(&queue).push(call);
+            lock_unpoisoned(&queue).push(call);
             Ok(())
         });
         let browser = channel.browser().clone();
@@ -806,7 +903,7 @@ mod tests {
                 .await
         });
         let call = loop {
-            if let Some(call) = lock(&calls).pop() {
+            if let Some(call) = lock_unpoisoned(&calls).pop() {
                 break call;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -892,7 +989,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let queue = Arc::clone(&calls);
         let channel = webview2::channel(move |call| {
-            lock(&queue).push(call.method.clone());
+            lock_unpoisoned(&queue).push(call.method.clone());
             // First two calls are Page.enable / Runtime.enable inside default_page/prepare;
             // answer cleanly so Fetch.enable runs.
             let reply = if call.method == "Target.getTargets" {
@@ -916,7 +1013,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let seen = lock(&calls).clone();
+        let seen = lock_unpoisoned(&calls).clone();
         assert!(
             seen.iter().any(|m| m == "Fetch.enable"),
             "expected Fetch.enable, saw {seen:?}"

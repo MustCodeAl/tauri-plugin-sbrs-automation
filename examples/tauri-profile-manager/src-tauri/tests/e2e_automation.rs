@@ -34,11 +34,12 @@
 #![cfg(unix)]
 
 use std::error::Error;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use seleniumbase_rs::{BaseCase, BrowserConfig};
 
@@ -112,13 +113,14 @@ const FAR: &str = r#"
 /// The app, started for this test and stopped when this is dropped.
 struct App {
     child: Child,
+    ready: Option<mpsc::Receiver<Result<(), String>>>,
 }
 
 impl App {
     /// Starts the app with the automation endpoint on, a home folder of its
     /// own in `home`, and a passphrase of its own for the new vault there.
     fn start(home: &Path) -> std::io::Result<Self> {
-        let child = Command::new(env!("CARGO_BIN_EXE_tauri-profile-manager"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tauri-profile-manager"))
             .env("SBRS_AUTOMATION", "1")
             .env("SBRS_AUTOMATION_TOKEN", TOKEN)
             .env("SBRS_AUTOMATION_PORT", PORT.to_string())
@@ -126,31 +128,76 @@ impl App {
             .env("XDG_DATA_HOME", home.join("data"))
             .env("SB_PROFILE_PASSPHRASE", "e2e test vault, not a secret")
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
-        Ok(Self { child })
-    }
-
-    /// Waits until the endpoint answers its status, failing at once if the
-    /// app exits first.
-    fn wait_until_served(&mut self, timeout: Duration) -> Result<(), String> {
-        let started = Instant::now();
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => {
-                    return Err(format!("the app exited before it was ready: {status}"));
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("child process stderr pipe was not captured"))?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut notified = false;
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                eprintln!("{line}");
+                if !notified {
+                    if line.contains("tauri-plugin-sbrs-automation: WebDriver at ") {
+                        let _ = tx.try_send(Ok(()));
+                        notified = true;
+                    } else if line.contains("tauri-plugin-sbrs-automation: no WebDriver endpoint") {
+                        let _ = tx.try_send(Err(line));
+                        notified = true;
+                    }
                 }
-                Ok(None) => {}
-                Err(error) => return Err(format!("cannot watch the app: {error}")),
             }
-            if endpoint_is_ready() {
-                return Ok(());
-            }
-            if started.elapsed() > timeout {
-                return Err(format!(
-                    "the app did not serve http://127.0.0.1:{PORT}/{TOKEN}/status in {timeout:?}"
+            if !notified {
+                let _ = tx.try_send(Err(
+                    "the app closed stderr before announcing its WebDriver endpoint".to_owned(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(250));
+        });
+        Ok(Self {
+            child,
+            ready: Some(rx),
+        })
+    }
+
+    /// Waits until the plugin announces its WebDriver endpoint on stderr and
+    /// verifies that `/status` answers ready, failing at once if the app exits
+    /// or cannot bind first.
+    fn wait_until_served(&mut self, timeout: Duration) -> Result<(), String> {
+        let rx = self
+            .ready
+            .take()
+            .ok_or_else(|| "wait_until_served called more than once".to_owned())?;
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(())) => {
+                if endpoint_is_ready() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "the app announced its endpoint, but http://127.0.0.1:{PORT}/{TOKEN}/status is not ready"
+                    ))
+                }
+            }
+            Ok(Err(message)) => {
+                if let Ok(Some(status)) = self.child.try_wait() {
+                    return Err(format!(
+                        "the app exited before it was ready ({status}): {message}"
+                    ));
+                }
+                Err(message)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "the app did not serve http://127.0.0.1:{PORT}/{TOKEN}/status in {timeout:?}"
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => match self.child.try_wait() {
+                Ok(Some(status)) => Err(format!("the app exited before it was ready: {status}")),
+                Ok(None) => Err("stderr reader exited before the app became ready".to_owned()),
+                Err(error) => Err(format!("cannot watch the app: {error}")),
+            },
         }
     }
 }
@@ -178,19 +225,44 @@ fn endpoint_is_ready() -> bool {
     answer.starts_with("HTTP/1.1 200") && answer.contains("\"ready\":true")
 }
 
-/// Waits until the list shows `count` profile cards.
+/// Waits until the list shows `count` profile cards using a DOM `MutationObserver`.
 async fn wait_for_cards(sb: &mut BaseCase, count: usize) -> Result<(), Box<dyn Error>> {
-    let started = Instant::now();
-    loop {
-        let shown = sb.find_elements(CARD).await?.len();
-        if shown == count {
-            return Ok(());
-        }
-        if started.elapsed() > Duration::from_secs(10) {
-            return Err(format!("expected {count} profile cards, the list shows {shown}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let script = format!(
+        r#"
+        const done = arguments[arguments.length - 1];
+        const selector = {CARD:?};
+        const target = {count};
+        const current = () => document.querySelectorAll(selector).length;
+        if (current() === target) {{
+            done(target);
+            return;
+        }}
+        const root = document.getElementById('profile-list') || document.body;
+        let settled = false;
+        const finish = () => {{
+            if (settled) return;
+            settled = true;
+            observer.disconnect();
+            clearTimeout(timer);
+            done(current());
+        }};
+        const observer = new MutationObserver(() => {{
+            if (current() === target) finish();
+        }});
+        const timer = setTimeout(finish, 10000);
+        observer.observe(root, {{ childList: true, subtree: true, attributes: true }});
+        if (current() === target) finish();
+        "#
+    );
+    let shown = sb
+        .execute_async_script(&script)
+        .await?
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok());
+    if shown == Some(count) {
+        return Ok(());
     }
+    Err(format!("expected {count} profile cards, the list shows {shown:?}").into())
 }
 
 /// What the test does in the window.

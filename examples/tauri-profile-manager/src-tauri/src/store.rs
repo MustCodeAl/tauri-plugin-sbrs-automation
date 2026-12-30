@@ -113,6 +113,12 @@ impl fmt::Display for PersistError {
 
 impl std::error::Error for PersistError {}
 
+impl From<PersistError> for crate::error::AppError {
+    fn from(error: PersistError) -> Self {
+        Self::from_source(error)
+    }
+}
+
 impl From<StorageError> for PersistError {
     fn from(error: StorageError) -> Self {
         Self::Failed(error.to_string())
@@ -208,6 +214,7 @@ impl AppState {
         if let Some(storage) = storage {
             storage.put_profile(&profile).await?;
         }
+        tracing::info!(profile_id = %profile.id, name = %profile.name, "added profile");
         profiles.push(profile);
         Ok(())
     }
@@ -265,12 +272,9 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::session::SessionError`] if closing the underlying
+    /// Returns [`crate::error::AppError`] if closing the underlying
     /// browser session fails.
-    pub async fn close_session(
-        &self,
-        session_id: &str,
-    ) -> Result<bool, crate::session::SessionError> {
+    pub async fn close_session(&self, session_id: &str) -> Result<bool, crate::error::AppError> {
         let mut session = {
             let mut sessions = self.sessions.lock().await;
             let Some(session) = sessions.remove(session_id) else {
@@ -471,7 +475,9 @@ impl AppState {
         };
         let count = handles.len();
         for handle in handles {
-            let _ = handle.cancel.send(true);
+            if handle.cancel.send(true).is_err() {
+                tracing::debug!("script task cancellation receiver already dropped");
+            }
             handle.abort.abort();
         }
         count

@@ -1,22 +1,21 @@
 use std::fmt;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use seleniumbase_rs::{Browser, BrowserConfig, DriverMode, SeleniumBaseError};
-use seleniumbase_rs_stealth::identity::Fingerprint;
+use seleniumbase_rs::{Browser, DriverMode};
 use seleniumbase_rs_stealth::identity::profile_payloads::ProfileParams;
+
+mod config;
+
+pub use config::{build_config, build_config_with_executable, resolve_fingerprint};
+pub(crate) use config::{default_profiles, profile_geolocation};
 
 const HTTP_OK: u16 = 200;
 const HTTP_BAD_REQUEST: u16 = 400;
 
 /// Default geolocation accuracy radius (in meters) when unspecified on a profile.
 pub(crate) const DEFAULT_GEOLOCATION_ACCURACY_METERS: f64 = 100.0;
-
-const NYC_LATITUDE: f64 = 40.7128;
-const NYC_LONGITUDE: f64 = -74.0060;
-const LONDON_LATITUDE: f64 = 51.5074;
-const LONDON_LONGITUDE: f64 = -0.1278;
 
 /// Common API status wrapper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +93,16 @@ impl Engine {
     }
 }
 
+fn deserialize_browser<'de, D>(deserializer: D) -> Result<Browser, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    serde_json::from_value::<Browser>(serde_json::Value::String(raw.clone()))
+        .or_else(|_| raw.parse::<Browser>())
+        .map_err(serde::de::Error::custom)
+}
+
 /// A `{ url_match, replace_with, policy }` referrer override rule saved with a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferrerRule {
@@ -120,8 +129,14 @@ pub struct Profile {
     /// versions, which are WebDriver profiles.
     #[serde(default)]
     pub engine: Engine,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_browser")]
     pub browser: Browser,
+    /// Optional managed or system browser core ID resolved at launch (see `browser_cores`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_core_id: Option<String>,
+    /// Optional explicit browser executable path overriding `browser_core_id` and auto-discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
     #[serde(default)]
     pub mode: DriverMode,
     pub user_agent: Option<String>,
@@ -144,7 +159,7 @@ pub struct Profile {
     /// Custom masking / anti-fingerprint settings for this profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<seleniumbase_rs_stealth::identity::Fingerprint>,
-    /// Optional persistent Chrome `user-data-dir` path for Pure CDP launches.
+    /// Optional persistent browser profile / `user-data-dir` path for Pure CDP and WebDriver launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_data_dir: Option<PathBuf>,
     /// Optional per-URL referrer header rules applied on start.
@@ -175,6 +190,8 @@ pub enum ProfileValidationError {
     EmptyName,
     MissingWebDriverUrl,
     InvalidUserDataDir,
+    InvalidBrowserCoreId(String),
+    InvalidExecutablePath,
     InvalidReferrerUrlMatch(String),
     ReferrerHeaderLineBreak,
 }
@@ -187,6 +204,12 @@ impl fmt::Display for ProfileValidationError {
             Self::InvalidUserDataDir => {
                 f.write_str("user_data_dir must be non-empty without NUL or `..` segments")
             }
+            Self::InvalidBrowserCoreId(id) => {
+                write!(f, "Invalid browser_core_id `{id}`")
+            }
+            Self::InvalidExecutablePath => {
+                f.write_str("executable_path must be non-empty without NUL or `..` segments")
+            }
             Self::InvalidReferrerUrlMatch(url_match) => {
                 write!(f, "Invalid referrer rule url_match `{url_match}`")
             }
@@ -198,6 +221,12 @@ impl fmt::Display for ProfileValidationError {
 }
 
 impl std::error::Error for ProfileValidationError {}
+
+impl From<ProfileValidationError> for crate::error::AppError {
+    fn from(error: ProfileValidationError) -> Self {
+        Self::from_source(error)
+    }
+}
 
 impl Profile {
     /// Builds a profile from a creation payload.
@@ -212,6 +241,8 @@ impl Profile {
             container_url: new.container_url,
             engine: new.engine,
             browser: new.browser,
+            browser_core_id: new.browser_core_id,
+            executable_path: new.executable_path,
             mode: new.mode,
             user_agent: new.user_agent,
             proxy: new.proxy,
@@ -260,6 +291,22 @@ impl Profile {
                 return Err(ProfileValidationError::InvalidUserDataDir);
             }
         }
+        if let Some(ref core_id) = self.browser_core_id
+            && crate::browser_cores::validate_core_id(core_id).is_err()
+        {
+            return Err(ProfileValidationError::InvalidBrowserCoreId(
+                core_id.clone(),
+            ));
+        }
+        if let Some(ref exec_path) = self.executable_path {
+            let path = Path::new(exec_path);
+            if exec_path.trim().is_empty()
+                || exec_path.contains('\0')
+                || path.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(ProfileValidationError::InvalidExecutablePath);
+            }
+        }
         for rule in &self.referrer_rules {
             if rule.url_match.is_empty()
                 || rule
@@ -290,8 +337,14 @@ pub struct NewProfile {
     pub container_url: String,
     #[serde(default)]
     pub engine: Engine,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_browser")]
     pub browser: Browser,
+    /// Optional managed or system browser core ID resolved at launch (see `browser_cores`).
+    #[serde(default)]
+    pub browser_core_id: Option<String>,
+    /// Optional explicit browser executable path overriding `browser_core_id` and auto-discovery.
+    #[serde(default)]
+    pub executable_path: Option<String>,
     #[serde(default)]
     pub mode: DriverMode,
     pub user_agent: Option<String>,
@@ -312,7 +365,7 @@ pub struct NewProfile {
     /// Custom masking / anti-fingerprint settings (partial payloads allowed).
     #[serde(default)]
     pub fingerprint: Option<seleniumbase_rs_stealth::identity::Fingerprint>,
-    /// Optional persistent Chrome `user-data-dir` path for Pure CDP launches.
+    /// Optional persistent browser profile / `user-data-dir` path for Pure CDP and WebDriver launches.
     #[serde(default)]
     pub user_data_dir: Option<PathBuf>,
     /// Optional per-URL referrer override rules.
@@ -617,107 +670,6 @@ impl fmt::Debug for TwoFaEnableRequest {
     }
 }
 
-/// The two sample profiles a new install starts with.
-pub(crate) fn default_profiles() -> Vec<Profile> {
-    vec![
-        Profile {
-            id: "profile-a".into(),
-            name: "Container A (NYC)".into(),
-            container_url: "http://localhost:4444".into(),
-            engine: Engine::WebDriver,
-            browser: Browser::Chrome,
-            mode: DriverMode::WebDriver,
-            user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
-            proxy: None,
-            locale: Some("en-US".into()),
-            latitude: Some(NYC_LATITUDE),
-            longitude: Some(NYC_LONGITUDE),
-            accuracy: Some(DEFAULT_GEOLOCATION_ACCURACY_METERS),
-            headless: false,
-            tags: vec![],
-            folder_id: "default".into(),
-            cookies: vec![],
-            external_profile: None,
-            fingerprint: None,
-            user_data_dir: None,
-            referrer_rules: vec![],
-            local_storage: std::collections::BTreeMap::new(),
-        },
-        Profile {
-            id: "profile-b".into(),
-            name: "Container B (London)".into(),
-            container_url: "http://localhost:4445".into(),
-            engine: Engine::WebDriver,
-            browser: Browser::Chrome,
-            mode: DriverMode::WebDriver,
-            user_agent: Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36".into()),
-            proxy: None,
-            locale: Some("en-GB".into()),
-            latitude: Some(LONDON_LATITUDE),
-            longitude: Some(LONDON_LONGITUDE),
-            accuracy: Some(DEFAULT_GEOLOCATION_ACCURACY_METERS),
-            headless: false,
-            tags: vec![],
-            folder_id: "default".into(),
-            cookies: vec![],
-            external_profile: None,
-            fingerprint: None,
-            user_data_dir: None,
-            referrer_rules: vec![],
-            local_storage: std::collections::BTreeMap::new(),
-        },
-    ]
-}
-
-/// The browser configuration a launch of `profile` uses.
-///
-/// An imported profile supplies the base configuration. Otherwise the profile's
-/// own browser, address, proxy and locale do, and no driver is started here. A
-/// fingerprint on the profile replaces an imported one.
-///
-/// # Errors
-///
-/// [`SeleniumBaseError`] when the configuration is refused.
-pub fn build_config(profile: &Profile) -> Result<BrowserConfig, SeleniumBaseError> {
-    let builder = if let Some(params) = profile.external_profile.as_ref() {
-        params
-            .to_browser_config(&profile.container_url)
-            .into_builder()
-    } else {
-        let mut builder = BrowserConfig::builder()
-            .webdriver_url(profile.container_url.clone())
-            .browser(profile.browser)
-            .headless(profile.headless)
-            .mode(profile.mode);
-        if let Some(user_agent) = &profile.user_agent {
-            builder = builder.user_agent(user_agent.as_str());
-        }
-        if let Some(proxy) = &profile.proxy {
-            builder = builder.proxy(proxy.as_str());
-        }
-        if let Some(locale) = &profile.locale {
-            builder = builder.locale(locale.as_str());
-        }
-        builder
-    };
-    let mut config = builder.build()?;
-    if profile.external_profile.is_none() {
-        config.session.auto_start_driver = false;
-    }
-    Ok(config)
-}
-
-/// The effective fingerprint a launch or app window of `profile` uses: the
-/// profile's own fingerprint, else the one converted from an imported profile.
-pub fn resolve_fingerprint(profile: &Profile) -> Option<Fingerprint> {
-    profile.fingerprint.clone().or_else(|| {
-        profile
-            .external_profile
-            .as_ref()
-            .map(ProfileParams::to_fingerprint)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,5 +810,93 @@ mod tests {
         .unwrap();
         let created = Profile::from_new("p".to_owned(), ok_prof).unwrap();
         assert_eq!(created.referrer_rules.len(), 1);
+    }
+
+    #[test]
+    fn browser_core_id_executable_path_and_multi_browser_names_validate_and_round_trip() {
+        for (raw, expected) in [
+            ("Chrome", Browser::Chrome),
+            ("chromium", Browser::Chromium),
+            ("Edge", Browser::Edge),
+            ("brave", Browser::Brave),
+            ("Opera", Browser::Opera),
+            ("vivaldi", Browser::Vivaldi),
+            ("Firefox", Browser::Firefox),
+            ("safari", Browser::Safari),
+        ] {
+            let new: NewProfile = serde_json::from_value(serde_json::json!({
+                "name": "Multi",
+                "engine": "PureCdp",
+                "browser": raw,
+                "browser_core_id": "custom-core-1",
+                "executable_path": "/opt/browsers/bin/browser",
+            }))
+            .expect("deserialize NewProfile with browser and core fields");
+            let profile = Profile::from_new("p".to_owned(), new).expect("valid profile");
+            assert_eq!(profile.browser, expected, "{raw}");
+            assert_eq!(profile.browser_core_id.as_deref(), Some("custom-core-1"));
+            assert_eq!(
+                profile.executable_path.as_deref(),
+                Some("/opt/browsers/bin/browser")
+            );
+        }
+
+        let bad_core: NewProfile = serde_json::from_value(serde_json::json!({
+            "name": "BadCore",
+            "engine": "PureCdp",
+            "browser_core_id": "../escape",
+        }))
+        .expect("deserialize bad core payload");
+        assert!(matches!(
+            Profile::from_new("p".to_owned(), bad_core),
+            Err(ProfileValidationError::InvalidBrowserCoreId(_))
+        ));
+
+        let bad_exec: NewProfile = serde_json::from_value(serde_json::json!({
+            "name": "BadExec",
+            "engine": "PureCdp",
+            "executable_path": "../bin/chrome",
+        }))
+        .expect("deserialize bad executable payload");
+        assert_eq!(
+            Profile::from_new("p".to_owned(), bad_exec).expect_err("traversal executable fails"),
+            ProfileValidationError::InvalidExecutablePath
+        );
+    }
+
+    #[test]
+    fn build_config_forwards_user_data_dir_executable_path_and_firefox_bidi() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let profile_dir = dir.path().join("ff-profile");
+        let resolved_bin = dir.path().join("firefox-core");
+        let new: NewProfile = serde_json::from_value(serde_json::json!({
+            "name": "Firefox Profile",
+            "engine": "WebDriver",
+            "container_url": "http://localhost:4444",
+            "browser": "Firefox",
+            "locale": "de-DE",
+            "latitude": 52.52,
+            "longitude": 13.405,
+            "user_data_dir": profile_dir,
+        }))
+        .expect("deserialize Firefox profile");
+        let profile = Profile::from_new("ff".to_owned(), new).expect("valid Firefox profile");
+
+        let config = build_config_with_executable(&profile, Some(&resolved_bin))
+            .expect("build Firefox BrowserConfig");
+        assert_eq!(config.browser.kind, Browser::Firefox);
+        assert!(config.session.bidi, "Firefox WebDriver should enable BiDi");
+        assert_eq!(
+            config.browser.user_data_dir.as_deref(),
+            Some(profile_dir.as_path())
+        );
+        assert_eq!(
+            config.browser.executable_path.as_deref(),
+            Some(resolved_bin.as_path())
+        );
+        assert_eq!(
+            config.browser.geolocation,
+            Some((52.52, 13.405, Some(DEFAULT_GEOLOCATION_ACCURACY_METERS)))
+        );
     }
 }

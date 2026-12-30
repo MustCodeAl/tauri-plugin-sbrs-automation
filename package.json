@@ -1,9 +1,10 @@
 {
   "name": "tauri-plugin-sbrs-automation-bridge",
+  "version": "0.4.0",
   "private": true,
   "description": "Build tooling for src/bridge.js, the page script, generated from src/bridge.ts",
   "scripts": {
-    "bridge": "bun scripts/bridge.mjs",
+    "bridge": "\"$npm_execpath\" scripts/bridge.mjs",
     "check": "tsc --noEmit"
   },
   "devDependencies": {
