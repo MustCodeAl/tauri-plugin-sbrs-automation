@@ -3,7 +3,7 @@ name = "tauri-profile-manager"
 version = "0.4.0"
 description = "A Tauri App"
 authors = ["you"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -37,12 +37,13 @@ tauri-runtime-cef = "=3.0.0-alpha.7"
 tauri-plugin-opener = "=3.0.0-alpha.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+specta = { version = "2.0.0-rc.29", features = ["derive", "serde_json1"] }
 
 # `turso` provides `storage::ProfileVault`, the encrypted profile store. Matching
 # git URLs and release tags align `seleniumbase-rs-stealth` and the plugin so Cargo
 # unifies all copies of `seleniumbase-rs` to one commit.
-seleniumbase-rs = { version = "0.19.1", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.19.1", features = ["turso"] }
-seleniumbase-rs-stealth = { version = "0.19.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", tag = "v0.19.0", default-features = false, features = ["client"] }
+seleniumbase-rs = { version = "0.20.0", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.20.0", features = ["turso"] }
+seleniumbase-rs-stealth = { version = "0.20.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", tag = "v0.20.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "net", "signal", "sync", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 axum = "0.8"
@@ -64,12 +65,15 @@ ring = "0.17"
 # `stealth` feature gives a profile's app window the profile's fingerprint
 # (`src/app_window.rs`) and is fit for a shipped build: no port, no listener.
 # Its WebDriver endpoint is registered only with the `e2e` feature.
-tauri-plugin-sbrs-automation = { path = "../../..", version = "0.4.0", features = ["stealth"] }
+tauri-plugin-sbrs-automation = { path = "../../..", version = "0.5.0", features = ["stealth"] }
 
 [dev-dependencies]
 # `test-util` adds `sb_cdp::Browser::new_mocked`, so Pure CDP sessions can be
 # tested without launching Chrome.
-seleniumbase-rs = { version = "0.19.1", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.19.1", features = ["turso", "test-util"] }
+seleniumbase-rs = { version = "0.20.0", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.20.0", features = ["turso", "test-util"] }
+specta-serde = "0.0.16"
+specta-typescript = "0.0.16"
+specta-util = "0.0.16"
 tempfile = "3"
 tokio = { version = "1", features = ["macros"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
@@ -107,3 +111,4 @@ empty_structs_with_brackets = "warn"
 fn_to_numeric_cast_any = "warn"
 undocumented_unsafe_blocks = "warn"
 unnecessary_safety_doc = "warn"
+unwrap_used = "warn"

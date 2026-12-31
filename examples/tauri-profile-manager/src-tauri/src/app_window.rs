@@ -642,24 +642,25 @@ mod tests {
     const FAKE_LOGIN: &str = "http://alice:fake-pw-7@proxy.example:8080";
 
     fn login() -> Proxy {
-        Proxy::parse(FAKE_LOGIN).unwrap()
+        Proxy::parse(FAKE_LOGIN).expect("parse value")
     }
 
     #[test]
     fn the_proxy_login_stays_out_of_the_address_and_the_debug_output() {
         let mut profile = masked();
         profile.proxy = Some(FAKE_LOGIN.into());
-        let window = ProfileWindow::plan(&profile, None).unwrap();
-        let address = &window.proxy.as_ref().unwrap().0;
+        let window = ProfileWindow::plan(&profile, None).expect("build window plan");
+        let address = &window.proxy.as_ref().expect("expected Some value").0;
         assert_eq!(address.as_str(), "http://proxy.example:8080/");
-        let login = window.proxy_login.as_ref().unwrap();
+        let login = window.proxy_login.as_ref().expect("expected Some value");
         assert_eq!(login.credentials(), Some(("alice", "fake-pw-7")));
         assert!(!format!("{window:?}").contains("fake-pw-7"));
     }
 
     #[test]
     fn a_proxy_without_a_login_needs_no_answers() {
-        let (_, login) = proxy_url(Some("socks5://127.0.0.1:9050")).unwrap();
+        let (_, login) =
+            proxy_url(Some("socks5://127.0.0.1:9050")).expect("proxy url should succeed");
         assert!(login.is_none());
     }
 
@@ -670,8 +671,8 @@ mod tests {
             "requestId": "r1",
             "authChallenge": { "source": "Proxy", "origin": "http://proxy.example:8080" },
         });
-        let (method, params) =
-            fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered).unwrap();
+        let (method, params) = fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered)
+            .expect("fetch answer should succeed");
         assert_eq!(method, "Fetch.continueWithAuth");
         assert_eq!(params["requestId"], "r1");
         assert_eq!(
@@ -679,8 +680,8 @@ mod tests {
             json!({ "response": "ProvideCredentials", "username": "alice", "password": "fake-pw-7" })
         );
         // Cancel on repeat challenges for the same request so wrong credentials never loop.
-        let (_, again) =
-            fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered).unwrap();
+        let (_, again) = fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered)
+            .expect("fetch answer should succeed");
         assert_eq!(again["authChallengeResponse"]["response"], "CancelAuth");
     }
 
@@ -692,8 +693,8 @@ mod tests {
                 "requestId": "r2",
                 "authChallenge": { "source": source, "origin": "https://site.example" },
             });
-            let (_, params) =
-                fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered).unwrap();
+            let (_, params) = fetch_answer("Fetch.authRequired", &prompt, &login(), &mut answered)
+                .expect("fetch answer should succeed");
             assert_eq!(
                 params["authChallengeResponse"],
                 json!({ "response": "Default" })
@@ -743,11 +744,15 @@ mod tests {
     #[test]
     fn the_address_bar_takes_web_addresses_only() {
         assert_eq!(
-            address("example.com").unwrap().as_str(),
+            address("example.com")
+                .expect("resolve server address")
+                .as_str(),
             "https://example.com/"
         );
         assert_eq!(
-            address(" http://127.0.0.1:8080/a ").unwrap().as_str(),
+            address(" http://127.0.0.1:8080/a ")
+                .expect("resolve server address")
+                .as_str(),
             "http://127.0.0.1:8080/a"
         );
         for typed in [
@@ -785,8 +790,9 @@ mod tests {
             replace_with: Some("https://example.com/".to_owned()),
             policy: Some("origin".to_owned()),
         });
-        let window = ProfileWindow::plan(&profile, Some("https://example.com/")).unwrap();
-        let expected = StealthPlan::new(profile.fingerprint.as_ref().unwrap());
+        let window =
+            ProfileWindow::plan(&profile, Some("https://example.com/")).expect("build window plan");
+        let expected = StealthPlan::new(profile.fingerprint.as_ref().expect("expected Some value"));
         assert_eq!(window.plan.init_script(), expected.init_script());
         assert_eq!(window.url.as_str(), "https://example.com/");
         assert_eq!(window.title, profile.name);
@@ -797,14 +803,16 @@ mod tests {
     fn a_profile_without_a_fingerprint_is_refused() {
         let mut profile = masked();
         profile.fingerprint = None;
-        let error = ProfileWindow::plan(&profile, None).unwrap_err().to_string();
+        let error = ProfileWindow::plan(&profile, None)
+            .expect_err("ProfileWindow::plan should fail")
+            .to_string();
         assert!(error.contains("no fingerprint"), "{error}");
     }
 
     #[test]
     fn without_an_address_the_window_opens_a_blank_page() {
         for url in [None, Some(""), Some("  ")] {
-            let window = ProfileWindow::plan(&masked(), url).unwrap();
+            let window = ProfileWindow::plan(&masked(), url).expect("build window plan");
             assert_eq!(window.url.as_str(), BLANK, "{url:?}");
         }
     }
@@ -829,8 +837,12 @@ mod tests {
     #[test]
     fn each_window_gets_a_label_of_its_own() {
         let profile = masked();
-        let first = ProfileWindow::plan(&profile, None).unwrap().label;
-        let second = ProfileWindow::plan(&profile, None).unwrap().label;
+        let first = ProfileWindow::plan(&profile, None)
+            .expect("build window plan")
+            .label;
+        let second = ProfileWindow::plan(&profile, None)
+            .expect("build window plan")
+            .label;
         assert_ne!(first, second);
         for label in [&first, &second] {
             assert!(

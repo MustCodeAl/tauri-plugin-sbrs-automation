@@ -1,0 +1,1050 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="styles.css" />
+    <title>Profiles — SeleniumBase Profile Manager</title>
+    <script type="module" src="app.js" defer></script>
+  </head>
+
+  <body>
+    <a href="#maincontent" class="skip-link">Skip to main content</a>
+
+    <div class="app-shell" id="app-shell">
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <aside id="app-sidebar" class="sidebar" aria-label="Workspace navigation">
+        <div class="sidebar-header">
+          <div class="brand-lockup">
+            <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="18" rx="4" stroke="currentColor" stroke-width="1.8" />
+              <line x1="2" y1="8.5" x2="22" y2="8.5" stroke="currentColor" stroke-width="1.8" />
+              <rect x="5.5" y="11.5" width="5.5" height="6" rx="1.2" fill="currentColor" />
+              <line x1="13.5" y1="13" x2="18.5" y2="13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <line x1="13.5" y1="16.2" x2="17" y2="16.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span class="brand-name nav-label">Profile Client</span>
+          </div>
+
+          <button
+            id="sidebar-collapse"
+            class="icon-btn sidebar-collapse-btn"
+            type="button"
+            aria-expanded="true"
+            aria-controls="app-sidebar"
+            aria-label="Collapse navigation rail"
+            title="Collapse navigation rail"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M10.25 3.5L5.75 8L10.25 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <button
+            id="mobile-menu-close"
+            class="icon-btn mobile-close-btn"
+            type="button"
+            aria-label="Close navigation menu"
+          >
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <path d="M4.5 4.5L13.5 13.5M13.5 4.5L4.5 13.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="sidebar-workspace">
+          <button
+            id="sidebar-workspace-btn"
+            class="nav-item workspace-collapsed-btn"
+            type="button"
+            aria-label="Switch workspace"
+            title="Switch workspace"
+          >
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.4" />
+              <rect x="9" y="2.5" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.4" />
+              <rect x="2" y="9.5" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4" />
+              <rect x="9" y="9.5" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+          </button>
+
+          <div class="workspace-controls">
+            <label for="workspace-select" class="sidebar-section-label">Workspace</label>
+            <select id="workspace-select" aria-label="Active workspace"></select>
+            <form id="workspace-form" class="workspace-create-form" aria-label="Create workspace">
+              <label for="new-workspace" class="sr-only-label">New workspace name</label>
+              <input id="new-workspace" name="workspace_name" placeholder="New workspace" />
+              <button type="submit" class="secondary" aria-label="Add workspace">Add</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="sidebar-scroll">
+          <nav class="sidebar-group" aria-label="Primary views">
+            <p class="sidebar-section-label">Views</p>
+            <ul class="nav-list">
+              <li>
+                <button
+                  id="nav-all"
+                  class="nav-item is-active"
+                  type="button"
+                  data-nav-view="all"
+                  aria-current="page"
+                  aria-label="All Profiles"
+                  title="All Profiles"
+                >
+                  <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <rect x="2" y="7" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <rect x="2" y="11.5" width="12" height="2.5" rx="1" stroke="currentColor" stroke-width="1.4" />
+                  </svg>
+                  <span class="nav-label">All Profiles</span>
+                  <span id="nav-count-profiles" class="nav-count">0</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  id="nav-sessions"
+                  class="nav-item"
+                  type="button"
+                  data-nav-view="sessions"
+                  aria-label="Running Sessions"
+                  title="Running Sessions"
+                >
+                  <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M6.7 5.8L10.3 8L6.7 10.2V5.8Z" fill="currentColor" />
+                  </svg>
+                  <span class="nav-label">Running Sessions</span>
+                  <span id="nav-count-sessions" class="nav-count">0</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  id="nav-orchestrator"
+                  class="nav-item"
+                  type="button"
+                  data-nav-view="orchestrator"
+                  aria-label="Login Orchestrator"
+                  title="Login Orchestrator"
+                >
+                  <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="2" y="3" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <rect x="9" y="3" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <rect x="5.5" y="9.5" width="5" height="4" rx="1" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M4.5 7.5V8.7H11.5V7.5M8 8.7V9.5" stroke="currentColor" stroke-width="1.3" />
+                  </svg>
+                  <span class="nav-label">Login Orchestrator</span>
+                  <span id="nav-count-personas" class="nav-count">3</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  id="nav-org"
+                  class="nav-item"
+                  type="button"
+                  data-nav-view="org"
+                  aria-label="Folders and Tags"
+                  title="Folders and Tags"
+                >
+                  <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M2 4.2C2 3.5 2.5 3 3.2 3H6.2L7.5 4.4H12.8C13.5 4.4 14 4.9 14 5.6V11.8C14 12.5 13.5 13 12.8 13H3.2C2.5 13 2 12.5 2 11.8V4.2Z" stroke="currentColor" stroke-width="1.4" />
+                  </svg>
+                  <span class="nav-label">Folders &amp; Tags</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  id="nav-tools"
+                  class="nav-item"
+                  type="button"
+                  data-nav-view="tools"
+                  aria-label="Automation Tools"
+                  title="Automation Tools"
+                >
+                  <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M10.4 2.5A3.2 3.2 0 0 0 7.2 6.9L3 11.1L4.9 13L9.1 8.8A3.2 3.2 0 0 0 13.5 5.6L11.6 7.5L9.9 5.8L11.8 3.9A3.2 3.2 0 0 0 10.4 2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                  </svg>
+                  <span class="nav-label">Tools</span>
+                </button>
+              </li>
+            </ul>
+          </nav>
+
+          <div class="sidebar-group sidebar-folders-group">
+            <p class="sidebar-section-label">Folders</p>
+            <ul id="sidebar-folders" class="nav-list nav-list-compact" aria-label="Folder filters"></ul>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="endpoint-status" id="api-endpoint-pill" title="Local automation API status">
+            <span id="api-status-dot" class="status-dot is-checking" aria-hidden="true"></span>
+            <span id="api-base" class="endpoint-text font-mono nav-label" aria-live="polite">Checking API...</span>
+          </div>
+          <button
+            id="theme-toggle"
+            class="theme-toggle-btn"
+            type="button"
+            aria-pressed="false"
+            aria-label="Switch to dark theme"
+            title="Switch theme"
+          >
+            <svg class="nav-icon theme-icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M12.9 10.1A5.2 5.2 0 0 1 5.9 3.1A5.5 5.5 0 1 0 12.9 10.1Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+            </svg>
+            <svg class="nav-icon theme-icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.8" stroke="currentColor" stroke-width="1.4" />
+              <path d="M8 2V3.4M8 12.6V14M2 8H3.4M12.6 8H14M3.8 3.8L4.8 4.8M11.2 11.2L12.2 12.2M12.2 3.8L11.2 4.8M4.8 11.2L3.8 12.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span id="theme-toggle-label" class="nav-label">Dark</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="app-main-column" id="app-main-column">
+        <header class="app-topbar">
+          <div class="topbar-left">
+            <button
+              id="mobile-menu-open"
+              class="secondary mobile-menu-btn"
+              type="button"
+              aria-expanded="false"
+              aria-controls="app-sidebar"
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 4H13.5M2.5 8H13.5M2.5 12H13.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+              <span>Menu</span>
+            </button>
+            <h1 id="page-title">Profile Manager</h1>
+          </div>
+
+          <div class="topbar-controls" role="search">
+            <label for="profile-search" class="sr-only-label">Search profiles</label>
+            <input id="profile-search" type="search" placeholder="Search profiles by name or URL" />
+
+            <label for="folder-filter" class="sr-only-label">Filter by folder</label>
+            <select id="folder-filter">
+              <option value="">All folders</option>
+            </select>
+
+            <label for="tag-filter" class="sr-only-label">Filter by tag</label>
+            <select id="tag-filter">
+              <option value="">All tags</option>
+            </select>
+          </div>
+
+          <div class="topbar-actions">
+            <div id="bulk-actions" class="bulk-actions" hidden>
+              <span id="bulk-count" class="bulk-count"></span>
+              <button id="bulk-launch" class="secondary" type="button">Launch</button>
+              <button id="bulk-delete" class="danger" type="button">Delete</button>
+              <button id="bulk-clear" class="ghost" type="button" aria-label="Clear selected profiles">Clear</button>
+            </div>
+            <button id="refresh-profiles" class="secondary" type="button">Refresh</button>
+            <button id="open-create" class="primary" type="button">New profile</button>
+          </div>
+        </header>
+
+        <main id="maincontent" class="app-content" tabindex="-1">
+          <p id="storage-banner" class="banner" role="alert" hidden></p>
+
+          <section id="section-profiles" class="panel panel-profiles" data-view-section="profiles" aria-labelledby="profiles-heading">
+            <div class="section-bar">
+              <div class="section-title-group">
+                <h2 id="profiles-heading">Profiles</h2>
+                <span id="profiles-summary" class="muted"></span>
+              </div>
+              <div class="actions">
+                <button id="reset-filters" class="secondary" type="button" hidden>Reset filters</button>
+              </div>
+            </div>
+
+            <div id="profiles-error" class="inline-alert inline-alert-error" role="alert" hidden>
+              <span id="profiles-error-text"></span>
+              <button id="retry-profiles" class="secondary" type="button">Retry</button>
+            </div>
+
+            <div id="profiles-loading" class="skeleton-table" aria-live="polite" hidden>
+              <span class="sr-only-label">Loading profiles...</span>
+              <div class="skeleton-row" aria-hidden="true">
+                <span class="skeleton-cell skeleton-sm"></span>
+                <span class="skeleton-cell skeleton-lg"></span>
+                <span class="skeleton-cell skeleton-md"></span>
+                <span class="skeleton-cell skeleton-md"></span>
+              </div>
+              <div class="skeleton-row" aria-hidden="true">
+                <span class="skeleton-cell skeleton-sm"></span>
+                <span class="skeleton-cell skeleton-lg"></span>
+                <span class="skeleton-cell skeleton-md"></span>
+                <span class="skeleton-cell skeleton-md"></span>
+              </div>
+              <div class="skeleton-row" aria-hidden="true">
+                <span class="skeleton-cell skeleton-sm"></span>
+                <span class="skeleton-cell skeleton-lg"></span>
+                <span class="skeleton-cell skeleton-md"></span>
+                <span class="skeleton-cell skeleton-md"></span>
+              </div>
+            </div>
+
+            <div class="profile-table-shell" id="profile-table-shell">
+              <div class="profile-table-head" id="profile-table-head">
+                <div class="col-check">
+                  <input id="select-all-profiles" type="checkbox" aria-label="Select all visible profiles" />
+                </div>
+                <div class="col-name">Profile</div>
+                <div class="col-engine">Browser &amp; Target</div>
+                <div class="col-tags">Tags &amp; State</div>
+                <div class="col-actions">Actions</div>
+              </div>
+              <ul id="profile-list" class="profile-grid"></ul>
+            </div>
+
+            <div id="profiles-empty" class="empty-state" hidden>
+              <p id="profiles-empty-title" class="empty-state-title">No profiles in this workspace.</p>
+              <p id="profiles-empty-desc" class="muted">Create a profile to launch an isolated browser session.</p>
+              <div class="actions">
+                <button id="empty-create-btn" class="primary" type="button">New profile</button>
+                <button id="empty-reset-btn" class="secondary" type="button" hidden>Reset filters</button>
+              </div>
+            </div>
+          </section>
+
+          <section id="section-sessions" class="panel" data-view-section="sessions" aria-labelledby="sessions-heading">
+            <div class="section-bar">
+              <div>
+                <h2 id="sessions-heading">Active sessions</h2>
+                <p class="muted">Live WebDriver and Pure CDP browser processes attached to this client.</p>
+              </div>
+              <div class="actions">
+                <button id="refresh-sessions" class="secondary" type="button">Refresh</button>
+                <button id="stop-all-sessions" class="danger" type="button">Stop all sessions</button>
+              </div>
+            </div>
+            <ul id="session-list" class="session-list"></ul>
+            <p id="sessions-empty" class="empty-state-inline muted" hidden>
+              No sessions running. Launch a profile above to start a browser session.
+            </p>
+          </section>
+
+          <section id="section-orchestrator" class="panel multi-login-section" data-view-section="orchestrator" aria-labelledby="multi-login-heading">
+            <div class="section-bar">
+              <div>
+                <h2 id="multi-login-heading">Multi-Account Login Orchestrator</h2>
+                <p class="muted">
+                  Run simultaneous logins across isolated browser contexts and verify zero shared cookies.
+                </p>
+              </div>
+              <div class="actions">
+                <button id="btn-add-persona" class="secondary" type="button">Add Persona</button>
+                <button id="btn-multi-login-launch" class="primary" type="button">Launch Concurrent Sessions</button>
+              </div>
+            </div>
+
+            <div class="orchestrator-layout">
+              <div class="config-box">
+                <h3>Portal &amp; Authentication Targets</h3>
+                <div class="form-group">
+                  <label for="ml-target-url">Login Portal URL</label>
+                  <input id="ml-target-url" type="url" value="https://seleniumbase.io/simple/login" class="font-mono" />
+                </div>
+
+                <div class="form-row">
+                  <div class="form-group">
+                    <label for="ml-user-sel">Username Selector</label>
+                    <input id="ml-user-sel" value="#username" class="font-mono" />
+                  </div>
+                  <div class="form-group">
+                    <label for="ml-pass-sel">Password Selector</label>
+                    <input id="ml-pass-sel" value="#password" class="font-mono" />
+                  </div>
+                  <div class="form-group">
+                    <label for="ml-btn-sel">Submit Selector</label>
+                    <input id="ml-btn-sel" value="#login-btn, button[type='submit']" class="font-mono" />
+                  </div>
+                </div>
+
+                <h3 class="sub-heading">Configured Personas</h3>
+                <div class="table-wrap">
+                  <table class="persona-table" aria-label="Account Personas">
+                    <thead>
+                      <tr>
+                        <th scope="col">Persona</th>
+                        <th scope="col">Role</th>
+                        <th scope="col">Username</th>
+                        <th scope="col">Engine / OS</th>
+                        <th scope="col">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody id="ml-persona-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="config-box">
+                <div class="section-bar compact-bar">
+                  <h3>Live Session Telemetry</h3>
+                  <span id="ml-active-count" class="muted font-mono">0 / 0 active</span>
+                </div>
+
+                <div id="ml-telemetry-deck" class="telemetry-deck">
+                  <p id="ml-telemetry-empty" class="muted">Select Launch Concurrent Sessions to start isolated flows.</p>
+                </div>
+
+                <div id="ml-isolation-banner" class="isolation-banner" style="display: none;">
+                  <span>Context Isolation: <strong>Verified</strong> (0 shared cookies across distinct context IDs)</span>
+                  <button id="ml-btn-verify" class="secondary compact-btn" type="button">Re-verify</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="ml-pairwise-section" class="pairwise-section" style="display: none;">
+              <div class="section-bar compact-bar">
+                <div>
+                  <h3>Pairwise Cookie Isolation Verification Matrix</h3>
+                  <p class="muted">
+                    Cross-context token inspection computing jar intersection J_A ∩ J_B across all concurrent sessions.
+                  </p>
+                </div>
+                <button id="ml-btn-pairwise-reverify" class="secondary" type="button">Run Pairwise Verification</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="pairwise-table font-mono" aria-label="Pairwise Cookie Isolation Matrix">
+                  <thead>
+                    <tr>
+                      <th scope="col">Persona Pair (A ↔ B)</th>
+                      <th scope="col">Context IDs</th>
+                      <th scope="col">Cookie Counts</th>
+                      <th scope="col">Jar Intersection</th>
+                      <th scope="col">Isolation Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ml-pairwise-tbody"></tbody>
+                </table>
+              </div>
+
+              <div class="section-bar compact-bar jars-bar">
+                <h4>Isolated Context Cookie Jars</h4>
+                <span class="muted font-mono">Partition Policy: Strict Per-Context Ephemeral Jars</span>
+              </div>
+              <div id="ml-cookie-jars-grid" class="cookie-jars-grid font-mono"></div>
+            </div>
+          </section>
+
+          <section id="section-org" class="panel" data-view-section="org" aria-labelledby="org-heading">
+            <h2 id="org-heading">Folders and tags</h2>
+            <div class="split">
+              <div class="org-group">
+                <h3>Folders</h3>
+                <form id="folder-form" class="inline-form">
+                  <label for="new-folder" class="sr-only-label">New folder name</label>
+                  <input id="new-folder" placeholder="New folder name" />
+                  <button type="submit" class="secondary">Add</button>
+                </form>
+                <ul id="folder-list" class="chip-list"></ul>
+              </div>
+              <div class="org-group">
+                <h3>Tags</h3>
+                <form id="tag-form" class="inline-form">
+                  <label for="new-tag" class="sr-only-label">New tag name</label>
+                  <input id="new-tag" placeholder="New tag name" />
+                  <label for="new-tag-color" class="sr-only-label">Tag color</label>
+                  <input id="new-tag-color" type="color" value="#005ff9" />
+                  <button type="submit" class="secondary">Add</button>
+                </form>
+                <ul id="tag-list" class="chip-list"></ul>
+              </div>
+            </div>
+          </section>
+
+          <section id="section-tools" class="panel" data-view-section="tools" aria-labelledby="tools-heading">
+            <h2 id="tools-heading">Tools</h2>
+
+            <div class="tools-stack">
+              <details class="tool-drawer">
+                <summary class="tool-summary">Run script on selected profiles</summary>
+                <div class="tool-body">
+                  <p class="muted">
+                    Select profiles with the checkboxes on their rows, then paste a Rust test snippet to execute against each.
+                  </p>
+                  <div class="field">
+                    <label for="run-script-body">Script body</label>
+                    <textarea id="run-script-body" rows="6" class="font-mono"
+                      placeholder='sb.open("https://example.com").await?;'></textarea>
+                  </div>
+                  <div class="actions">
+                    <button id="run-script" class="primary" type="button">Run on selected</button>
+                    <button id="stop-script" class="danger" type="button">Stop script</button>
+                  </div>
+                  <pre id="run-script-result" class="output" aria-live="polite"></pre>
+                </div>
+              </details>
+
+              <details class="tool-drawer">
+                <summary class="tool-summary">Import / export profiles</summary>
+                <div class="tool-body">
+                  <div class="field">
+                    <label for="import-profile-json">Profile JSON</label>
+                    <textarea id="import-profile-json" rows="6" class="font-mono"
+                      placeholder='{"name":"Demo","browser_type":"chrome","parameters":{"flags":{},"fingerprint":{},"storage":{}}}'></textarea>
+                  </div>
+                  <div class="actions">
+                    <button id="import-profile" class="secondary" type="button">Import profile</button>
+                  </div>
+                  <p class="muted">To export, use the Export button on a profile row.</p>
+                </div>
+              </details>
+
+              <details class="tool-drawer">
+                <summary class="tool-summary">Proxy validation</summary>
+                <div class="tool-body">
+                  <form id="proxy-form" class="grid-form">
+                    <div class="field">
+                      <label for="proxy-type">Type</label>
+                      <select id="proxy-type">
+                        <option value="http">http</option>
+                        <option value="https">https</option>
+                        <option value="socks5">socks5</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="proxy-host">Host</label>
+                      <input id="proxy-host" required />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-port">Port</label>
+                      <input id="proxy-port" type="number" required />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-username">Username (optional)</label>
+                      <input id="proxy-username" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-password">Password (optional)</label>
+                      <input id="proxy-password" type="password" autocomplete="off" />
+                    </div>
+                    <div class="field actions-end">
+                      <button type="submit" class="secondary">Validate</button>
+                    </div>
+                  </form>
+                  <pre id="proxy-result" class="output" aria-live="polite"></pre>
+                </div>
+              </details>
+
+              <details class="tool-drawer">
+                <summary class="tool-summary">Cookies</summary>
+                <div class="tool-body">
+                  <div class="field">
+                    <label for="cookie-profile-id">Profile ID</label>
+                    <input id="cookie-profile-id" placeholder="Profile ID" class="font-mono" />
+                  </div>
+                  <div class="actions">
+                    <button id="export-cookies" class="secondary" type="button">Export cookies</button>
+                  </div>
+                  <div class="field">
+                    <label for="import-cookies-json">Cookies JSON to import</label>
+                    <textarea id="import-cookies-json" rows="4" class="font-mono"
+                      placeholder='[{"name":"session","value":"abc","domain":".example.com"}]'></textarea>
+                  </div>
+                  <div class="actions">
+                    <button id="import-cookies" class="secondary" type="button">Import cookies</button>
+                  </div>
+                  <pre id="cookie-result" class="output" aria-live="polite"></pre>
+                </div>
+              </details>
+
+              <details class="tool-drawer">
+                <summary class="tool-summary">Browser cores</summary>
+                <div class="tool-body">
+                  <div class="actions">
+                    <button id="refresh-cores" class="secondary" type="button">Refresh cores</button>
+                  </div>
+                  <ul id="browser-cores-list" class="session-list"></ul>
+                  <form id="load-core-form" class="grid-form" aria-label="Register or download browser core">
+                    <div class="field">
+                      <label for="core-id">Core ID</label>
+                      <input id="core-id" name="core_id" placeholder="custom-chrome" required />
+                    </div>
+                    <div class="field">
+                      <label for="core-kind">Kind</label>
+                      <select id="core-kind" name="core_kind">
+                        <option value="chrome">chrome</option>
+                        <option value="chromium">chromium</option>
+                        <option value="edge">edge</option>
+                        <option value="brave">brave</option>
+                        <option value="opera">opera</option>
+                        <option value="vivaldi">vivaldi</option>
+                        <option value="firefox">firefox</option>
+                        <option value="safari">safari</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="core-path">Local binary path (or URL below)</label>
+                      <input id="core-path" name="core_path" placeholder="/path/to/chrome" class="font-mono" />
+                    </div>
+                    <div class="field">
+                      <label for="core-url">Download URL (optional)</label>
+                      <input id="core-url" name="core_url" type="url" placeholder="https://..." class="font-mono" />
+                    </div>
+                    <div class="field actions-end">
+                      <button type="submit" class="secondary">Load core</button>
+                    </div>
+                  </form>
+                </div>
+              </details>
+
+              <details class="tool-drawer">
+                <summary class="tool-summary">Bookmarks import / export</summary>
+                <div class="tool-body">
+                  <div class="field">
+                    <label for="bookmark-profile-id">Profile ID (optional for export)</label>
+                    <input id="bookmark-profile-id" name="bookmark_profile_id" placeholder="Profile ID" class="font-mono" />
+                  </div>
+                  <div class="actions">
+                    <button id="export-bookmarks" class="secondary" type="button">Export bookmarks</button>
+                  </div>
+                  <div class="field">
+                    <label for="import-bookmarks-json">Bookmarks JSON to import</label>
+                    <textarea id="import-bookmarks-json" name="import_bookmarks_json" rows="4" class="font-mono"
+                      placeholder='[{"profile_id":"profile-a","title":"Docs","url":"https://example.com"}]'></textarea>
+                  </div>
+                  <div class="actions">
+                    <button id="import-bookmarks" class="secondary" type="button">Import bookmarks</button>
+                  </div>
+                  <pre id="bookmarks-result" class="output" aria-live="polite"></pre>
+                </div>
+              </details>
+
+              <details class="tool-drawer">
+                <summary class="tool-summary">Security / local account &amp; 2FA</summary>
+                <div class="tool-body">
+                  <p id="auth-status" class="muted" aria-live="polite">Not signed in locally.</p>
+                  <form id="auth-signin-form" class="grid-form" aria-label="Local account sign in">
+                    <div class="field">
+                      <label for="auth-username">Username</label>
+                      <input id="auth-username" name="username" autocomplete="username" required />
+                    </div>
+                    <div class="field">
+                      <label for="auth-password">Password</label>
+                      <input id="auth-password" name="password" type="password" autocomplete="current-password" required />
+                    </div>
+                    <div class="field">
+                      <label for="auth-totp">TOTP code (if 2FA enabled)</label>
+                      <input id="auth-totp" name="totp_code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" />
+                    </div>
+                    <div class="field actions-end">
+                      <button type="submit" class="secondary">Sign in</button>
+                    </div>
+                  </form>
+                  <div class="actions">
+                    <button id="auth-refresh-token" class="secondary" type="button">Refresh token</button>
+                    <button id="twofa-setup-btn" class="secondary" type="button">Setup 2FA</button>
+                  </div>
+                  <pre id="twofa-setup-result" class="output" aria-live="polite"></pre>
+                  <form id="twofa-enable-form" class="inline-form" aria-label="Enable two-factor authentication">
+                    <label for="twofa-enable-code">Verify TOTP code to enable 2FA</label>
+                    <input id="twofa-enable-code" name="enable_code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" required />
+                    <button type="submit" class="secondary">Enable 2FA</button>
+                  </form>
+                </div>
+              </details>
+            </div>
+          </section>
+
+          <p id="status" role="status" aria-live="polite"></p>
+        </main>
+      </div>
+    </div>
+
+    <dialog id="profile-dialog" class="modal-dialog modal-profile" aria-labelledby="profile-dialog-title">
+      <form id="profile-form" method="dialog" class="dialog-form">
+        <div class="dialog-header">
+          <h2 id="profile-dialog-title">New profile</h2>
+          <button id="close-profile-dialog" class="icon-btn" type="button" aria-label="Close dialog">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+
+        <input type="hidden" id="profile-id" />
+
+        <div class="dialog-tabs" role="tablist" aria-label="Profile configuration sections">
+          <button
+            id="tab-overview"
+            class="dialog-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-overview"
+            data-dialog-tab="overview"
+          >
+            Overview
+          </button>
+          <button
+            id="tab-network"
+            class="dialog-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-network"
+            data-dialog-tab="network"
+          >
+            Proxy &amp; Location
+          </button>
+          <button
+            id="tab-storage"
+            class="dialog-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-storage"
+            data-dialog-tab="storage"
+          >
+            Core &amp; Storage
+          </button>
+          <button
+            id="tab-masking"
+            class="dialog-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-masking"
+            data-dialog-tab="masking"
+          >
+            Masking
+          </button>
+        </div>
+
+        <div class="dialog-body">
+          <div id="panel-overview" class="dialog-tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+            <div class="grid-form">
+              <div class="field">
+                <label for="profile-name">Name <span aria-hidden="true">*</span></label>
+                <input id="profile-name" required autofocus />
+              </div>
+              <div class="field">
+                <label for="profile-engine">Engine</label>
+                <select id="profile-engine" aria-describedby="engine-hint">
+                  <option value="WebDriver">WebDriver (Selenium container)</option>
+                  <option value="PureCdp">Pure CDP (Chromium browser on this computer)</option>
+                </select>
+                <small id="engine-hint" class="muted">
+                  Pure CDP starts a Chromium-based browser directly: no Docker and no WebDriver URL.
+                </small>
+              </div>
+              <div class="field">
+                <label for="container-url">WebDriver URL <span aria-hidden="true">*</span></label>
+                <input id="container-url" placeholder="http://localhost:4444" class="font-mono" required />
+              </div>
+              <div class="field">
+                <label for="profile-browser">Browser</label>
+                <select id="profile-browser">
+                  <option value="Chrome">Chrome</option>
+                  <option value="Chromium">Chromium</option>
+                  <option value="Edge">Edge</option>
+                  <option value="Brave">Brave</option>
+                  <option value="Opera">Opera</option>
+                  <option value="Vivaldi">Vivaldi</option>
+                  <option value="Firefox">Firefox</option>
+                  <option value="Safari">Safari</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="profile-mode">Driver mode</label>
+                <select id="profile-mode">
+                  <option value="WebDriver">WebDriver</option>
+                  <option value="Uc">Undetected (UC)</option>
+                  <option value="Cdp">CDP</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="profile-folder">Folder</label>
+                <select id="profile-folder"></select>
+              </div>
+              <div class="field checkbox-field">
+                <input id="headless" type="checkbox" />
+                <label for="headless">Headless</label>
+              </div>
+            </div>
+
+            <fieldset class="field tags-field">
+              <legend>Tags</legend>
+              <div id="profile-tags" class="chip-list selectable"></div>
+            </fieldset>
+          </div>
+
+          <div id="panel-network" class="dialog-tab-panel" role="tabpanel" aria-labelledby="tab-network" hidden>
+            <div class="grid-form">
+              <div class="field">
+                <label for="proxy">Proxy (optional)</label>
+                <input id="proxy" placeholder="scheme://host:port" class="font-mono" />
+              </div>
+              <div class="field">
+                <label for="user-agent">User agent (optional)</label>
+                <input id="user-agent" />
+              </div>
+              <div class="field">
+                <label for="locale">Locale (optional)</label>
+                <input id="locale" placeholder="en-US" />
+              </div>
+              <div class="field">
+                <label for="latitude">Latitude (optional)</label>
+                <input id="latitude" type="number" step="any" />
+              </div>
+              <div class="field">
+                <label for="longitude">Longitude (optional)</label>
+                <input id="longitude" type="number" step="any" />
+              </div>
+              <div class="field">
+                <label for="accuracy">Accuracy in meters (optional)</label>
+                <input id="accuracy" type="number" step="any" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="referrer-rules">Referrer rules JSON (optional)</label>
+              <textarea id="referrer-rules" name="referrer_rules" rows="3" class="font-mono"
+                placeholder='[{"url_match":"https://example.com/*","replace_with":"https://example.com/","policy":"strict-origin-when-cross-origin"}]'></textarea>
+            </div>
+          </div>
+
+          <div id="panel-storage" class="dialog-tab-panel" role="tabpanel" aria-labelledby="tab-storage" hidden>
+            <div class="grid-form">
+              <div class="field">
+                <label for="browser-core-id">Browser core ID (optional)</label>
+                <input id="browser-core-id" name="browser_core_id" list="browser-core-options" placeholder="system-brave or managed core ID" />
+                <datalist id="browser-core-options"></datalist>
+              </div>
+              <div class="field">
+                <label for="executable-path">Executable path (optional)</label>
+                <input id="executable-path" name="executable_path" placeholder="/path/to/browser" class="font-mono" />
+              </div>
+              <div class="field">
+                <label for="user-data-dir">User data dir (optional)</label>
+                <input id="user-data-dir" name="user_data_dir" placeholder="/path/to/browser-profile" class="font-mono" />
+              </div>
+            </div>
+          </div>
+
+          <div id="panel-masking" class="dialog-tab-panel" role="tabpanel" aria-labelledby="tab-masking" hidden>
+            <details class="masking" id="masking-details" open>
+              <summary class="tool-summary">Custom masking (anti-fingerprinting)</summary>
+              <div class="masking-body">
+                <div class="field checkbox-field">
+                  <input id="masking-enabled" type="checkbox" />
+                  <label for="masking-enabled">Enable custom masking for this profile</label>
+                </div>
+                <p class="muted">
+                  Leave a field empty to keep the browser's natural value. The dimension selects below control empty settings: "Natural" keeps the real value, "Random" draws a coherent value, and "Off" turns supported APIs off.
+                </p>
+
+                <fieldset class="field tags-field">
+                  <legend>Navigator &amp; hardware</legend>
+                  <div class="grid-form">
+                    <div class="field">
+                      <label for="fp-os">OS persona</label>
+                      <select id="fp-os">
+                        <option value="">Natural</option>
+                        <option value="Windows">Windows</option>
+                        <option value="Macos">macOS</option>
+                        <option value="Linux">Linux</option>
+                        <option value="Android">Android</option>
+                        <option value="ios">iOS</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="fp-platform">navigator.platform</label>
+                      <input id="fp-platform" placeholder="Win32 / MacIntel / Linux x86_64" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-cores">CPU cores (hardwareConcurrency)</label>
+                      <input id="fp-cores" type="number" min="1" max="128" placeholder="8" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-memory">Device memory (GB)</label>
+                      <input id="fp-memory" type="number" step="0.5" min="0" placeholder="8" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-touch">Max touch points</label>
+                      <input id="fp-touch" type="number" min="0" max="10" placeholder="0" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-vendor">navigator.vendor</label>
+                      <input id="fp-vendor" placeholder="Google Inc." />
+                    </div>
+                  </div>
+                </fieldset>
+
+                <fieldset class="field tags-field">
+                  <legend>Localization &amp; timezone</legend>
+                  <div class="grid-form">
+                    <div class="field">
+                      <label for="fp-languages">Languages (comma-separated)</label>
+                      <input id="fp-languages" placeholder="en-US,en" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-accept">Accept-Language header</label>
+                      <input id="fp-accept" placeholder="en-US,en;q=0.9" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-timezone">Timezone (IANA)</label>
+                      <input id="fp-timezone" placeholder="America/New_York" />
+                    </div>
+                  </div>
+                </fieldset>
+
+                <fieldset class="field tags-field">
+                  <legend>Screen &amp; rendering</legend>
+                  <div class="grid-form">
+                    <div class="field">
+                      <label for="fp-screen-w">Screen width</label>
+                      <input id="fp-screen-w" type="number" min="0" placeholder="1920" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-screen-h">Screen height</label>
+                      <input id="fp-screen-h" type="number" min="0" placeholder="1080" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-pixel-ratio">Pixel ratio</label>
+                      <input id="fp-pixel-ratio" type="number" step="0.25" min="0" placeholder="1" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-color-depth">Color depth</label>
+                      <input id="fp-color-depth" type="number" min="0" placeholder="24" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-webgl-vendor">WebGL vendor</label>
+                      <input id="fp-webgl-vendor" placeholder="Google Inc. (NVIDIA)" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-webgl-renderer">WebGL renderer</label>
+                      <input id="fp-webgl-renderer" placeholder="ANGLE (NVIDIA, ...)" />
+                    </div>
+                  </div>
+                </fieldset>
+
+                <fieldset class="field tags-field">
+                  <legend>Media devices &amp; fonts</legend>
+                  <div class="grid-form">
+                    <div class="field">
+                      <label for="fp-audio-in">Audio inputs</label>
+                      <input id="fp-audio-in" type="number" min="0" placeholder="1" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-audio-out">Audio outputs</label>
+                      <input id="fp-audio-out" type="number" min="0" placeholder="1" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-video-in">Video inputs</label>
+                      <input id="fp-video-in" type="number" min="0" placeholder="1" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="fp-fonts">Font list (one per line)</label>
+                    <textarea id="fp-fonts" rows="3" placeholder="Arial&#10;Helvetica&#10;Times New Roman"></textarea>
+                  </div>
+                </fieldset>
+
+                <fieldset class="field tags-field">
+                  <legend>WebRTC &amp; noise</legend>
+                  <div class="grid-form">
+                    <div class="field">
+                      <label for="fp-webrtc-policy">WebRTC IP policy</label>
+                      <select id="fp-webrtc-policy">
+                        <option value="">Natural</option>
+                        <option value="DisableNonProxiedUdp">Disable non-proxied UDP</option>
+                        <option value="PublicInterfaceOnly">Public interface only</option>
+                        <option value="PublicAndPrivateInterfaces">Public and private</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="fp-webrtc-public">WebRTC public IP</label>
+                      <input id="fp-webrtc-public" placeholder="203.0.113.10" class="font-mono" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-webrtc-local">WebRTC local IP</label>
+                      <input id="fp-webrtc-local" placeholder="192.168.1.42" class="font-mono" />
+                    </div>
+                    <div class="field">
+                      <label for="fp-seed">Noise seed</label>
+                      <input id="fp-seed" type="number" min="0" placeholder="Random if empty" />
+                    </div>
+                  </div>
+                </fieldset>
+
+                <fieldset class="field tags-field">
+                  <legend>Empty settings, by dimension</legend>
+                  <div class="grid-form">
+                    <div class="field">
+                      <label for="flag-navigator">Navigator</label>
+                      <select id="flag-navigator" data-flag="navigator_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-localization">Localization</label>
+                      <select id="flag-localization" data-flag="localization_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-timezone">Timezone</label>
+                      <select id="flag-timezone" data-flag="timezone_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-screen">Screen</label>
+                      <select id="flag-screen" data-flag="screen_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-graphics">Graphics (WebGL)</label>
+                      <select id="flag-graphics" data-flag="graphics_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-canvas">Canvas noise</label>
+                      <select id="flag-canvas" data-flag="canvas_noise" class="canvas-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-fonts">Fonts</label>
+                      <select id="flag-fonts" data-flag="fonts_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-media">Media devices</label>
+                      <select id="flag-media" data-flag="media_devices_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-webrtc">WebRTC</label>
+                      <select id="flag-webrtc" data-flag="webrtc_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-geo">Geolocation</label>
+                      <select id="flag-geo" data-flag="geolocation_masking" class="masking-flag"></select>
+                    </div>
+                    <div class="field">
+                      <label for="flag-geo-popup">Geolocation popup</label>
+                      <select id="flag-geo-popup" data-flag="geolocation_popup" class="popup-flag"></select>
+                    </div>
+                  </div>
+                </fieldset>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div class="dialog-actions">
+          <button type="button" class="secondary" id="cancel-profile">Cancel</button>
+          <button type="submit" class="primary" id="save-profile">Save profile</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="confirm-dialog" class="modal-dialog modal-confirm" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Confirm</h2>
+      <p id="confirm-message"></p>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" id="confirm-cancel" autofocus>Cancel</button>
+        <button type="button" id="confirm-ok" class="danger">Delete</button>
+      </div>
+    </dialog>
+  </body>
+</html>

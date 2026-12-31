@@ -11,6 +11,7 @@ use seleniumbase_rs::Browser;
 use seleniumbase_rs::browser::binaries::{self, Platform};
 use seleniumbase_rs::undetected::patcher::find_system_chrome;
 use serde::{Deserialize, Serialize};
+use specta::Type;
 use tokio::io::{AsyncWriteExt as _, BufWriter};
 
 const MANIFEST_FILE: &str = "core.json";
@@ -56,7 +57,7 @@ async fn remove_partial_download(path: &Path) {
 }
 
 /// Origin of a discovered browser core.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserCoreSource {
     System,
@@ -64,9 +65,10 @@ pub enum BrowserCoreSource {
 }
 
 /// A locally available or managed browser binary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct BrowserCore {
     pub id: String,
+    #[specta(type = String)]
     pub path: PathBuf,
     pub kind: String,
     pub source: BrowserCoreSource,
@@ -671,13 +673,15 @@ mod tests {
 
     fn create_fake_executable(dir: &Path, name: &str) -> PathBuf {
         let bin = dir.join(name);
-        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write test file");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            let mut perms = std::fs::metadata(&bin)
+                .expect("read file metadata")
+                .permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(&bin, perms).unwrap();
+            std::fs::set_permissions(&bin, perms).expect("set file permissions");
         }
         bin
     }
@@ -703,36 +707,46 @@ mod tests {
             );
         }
         for good in ["chrome-131", "custom_core.1", "edge-beta"] {
-            assert_eq!(validate_core_id(good).unwrap(), good);
+            assert_eq!(
+                validate_core_id(good).expect("validate core id should succeed"),
+                good
+            );
         }
     }
 
     #[tokio::test]
     async fn managed_core_register_list_and_delete_round_trip() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("create temp directory");
         let cores_dir = root.path().join("browser_cores");
         let bin = create_fake_executable(root.path(), "mock-chrome");
 
         let core = register_local_core(&cores_dir, &[], "custom-chrome", Some("Chrome"), &bin)
             .await
-            .unwrap();
+            .expect("register local core should succeed");
         assert_eq!(core.id, "custom-chrome");
         assert_eq!(core.kind, "chrome");
         assert_eq!(core.source, BrowserCoreSource::Managed);
 
-        let listed = list_managed_cores(&cores_dir).await.unwrap();
+        let listed = list_managed_cores(&cores_dir)
+            .await
+            .expect("list managed browser cores");
         assert_eq!(listed, vec![core]);
 
         delete_managed_core(&cores_dir, &[], "custom-chrome")
             .await
-            .unwrap();
-        assert!(list_managed_cores(&cores_dir).await.unwrap().is_empty());
+            .expect("delete managed browser core");
+        assert!(
+            list_managed_cores(&cores_dir)
+                .await
+                .expect("list managed browser cores")
+                .is_empty()
+        );
         assert!(!cores_dir.join("custom-chrome").exists());
     }
 
     #[tokio::test]
     async fn delete_refuses_system_cores_and_missing_or_traversal_ids() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("create temp directory");
         let cores_dir = root.path().join("browser_cores");
         let system_cores = vec![BrowserCore {
             id: "system-chrome".into(),
@@ -743,23 +757,23 @@ mod tests {
 
         let forbidden = delete_managed_core(&cores_dir, &system_cores, "system-chrome")
             .await
-            .unwrap_err();
+            .expect_err("delete managed core should fail");
         assert!(matches!(forbidden, BrowserCoreError::Forbidden(_)));
 
         let traversal = delete_managed_core(&cores_dir, &system_cores, "../etc")
             .await
-            .unwrap_err();
+            .expect_err("delete managed core should fail");
         assert!(matches!(traversal, BrowserCoreError::InvalidId(_)));
 
         let missing = delete_managed_core(&cores_dir, &system_cores, "nonexistent")
             .await
-            .unwrap_err();
+            .expect_err("delete managed core should fail");
         assert!(matches!(missing, BrowserCoreError::NotFound(_)));
     }
 
     #[tokio::test]
     async fn register_rejects_missing_or_traversal_binary_paths() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("create temp directory");
         let cores_dir = root.path().join("browser_cores");
 
         let missing = root.path().join("does-not-exist");
@@ -777,7 +791,7 @@ mod tests {
 
     #[tokio::test]
     async fn download_core_rejects_bad_urls_and_reports_unreachable_endpoints() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("create temp directory");
         let cores_dir = root.path().join("browser_cores");
 
         assert!(matches!(
@@ -786,13 +800,16 @@ mod tests {
         ));
 
         // Bind an ephemeral port and drop the listener immediately so connection is refused cleanly.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test TCP listener");
+        let port = listener
+            .local_addr()
+            .expect("read local socket address")
+            .port();
         drop(listener);
         let url = format!("http://127.0.0.1:{port}/chrome.tar.gz");
         let err = download_core(&cores_dir, &[], "offline-core", None, &url)
             .await
-            .unwrap_err();
+            .expect_err("download core should fail");
         assert!(matches!(err, BrowserCoreError::Http(_)), "{err}");
     }
 

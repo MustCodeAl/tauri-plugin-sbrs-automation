@@ -8,6 +8,7 @@ use std::time::Instant;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use specta::Type;
 use tokio::task::JoinSet;
 
 use seleniumbase_rs::SeleniumBaseError;
@@ -19,7 +20,7 @@ use crate::error::AppError;
 use crate::models::{BrowserCookie, Profile, resolve_fingerprint};
 
 /// Selectors used when an account specifies login credentials.
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Type)]
 pub struct MultiLoginSelectors {
     #[serde(default)]
     pub username: Option<String>,
@@ -40,7 +41,7 @@ impl fmt::Debug for MultiLoginSelectors {
 }
 
 /// One account / persona to run inside its own isolated `BrowserContext`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Type)]
 pub struct MultiLoginAccount {
     pub name: String,
     #[serde(default)]
@@ -69,7 +70,7 @@ impl fmt::Debug for MultiLoginAccount {
 }
 
 /// Payload for `POST /api/v1/multi_login/run`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct MultiLoginRequest {
     pub target_url: String,
     #[serde(default)]
@@ -79,7 +80,7 @@ pub struct MultiLoginRequest {
 }
 
 /// Per-context result returned by `POST /api/v1/multi_login/run`.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Type)]
 pub struct MultiLoginContextResult {
     pub account_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,7 +109,7 @@ impl fmt::Debug for MultiLoginContextResult {
 }
 
 /// Pairwise comparison between two contexts' cookie jars.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
 pub struct PairwiseIsolationEntry {
     pub account_a: String,
     pub account_b: String,
@@ -119,14 +120,14 @@ pub struct PairwiseIsolationEntry {
 }
 
 /// Error recorded for a specific account context during a multi-login run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
 pub struct MultiLoginErrorEntry {
     pub account_name: String,
     pub message: String,
 }
 
 /// Structured multi-login isolation report returned by `POST /api/v1/multi_login/run`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Type)]
 pub struct MultiLoginReport {
     pub target_url: String,
     pub contexts: Vec<MultiLoginContextResult>,
@@ -724,7 +725,7 @@ mod tests {
             },
             &[],
         )
-        .unwrap();
+        .expect("validate request should succeed");
 
         let report = run_multi_login_with_browser(&browser, &validated).await;
 

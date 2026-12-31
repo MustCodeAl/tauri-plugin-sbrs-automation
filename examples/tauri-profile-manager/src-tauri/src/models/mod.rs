@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use specta::Type;
 
 use seleniumbase_rs::{Browser, DriverMode};
 use seleniumbase_rs_stealth::identity::profile_payloads::ProfileParams;
@@ -18,7 +19,7 @@ const HTTP_BAD_REQUEST: u16 = 400;
 pub(crate) const DEFAULT_GEOLOCATION_ACCURACY_METERS: f64 = 100.0;
 
 /// Common API status wrapper.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct ApiStatus {
     pub error_code: String,
     pub http_code: u16,
@@ -43,7 +44,7 @@ impl ApiStatus {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct ApiResponse<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<T>,
@@ -74,7 +75,7 @@ impl<T> ApiResponse<T> {
 ///
 /// Profiles saved before this existed have no engine and keep using
 /// WebDriver, so nothing about an existing profile changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum Engine {
     /// A WebDriver server, normally a `selenium/standalone-chrome` container.
     #[default]
@@ -104,7 +105,7 @@ where
 }
 
 /// A `{ url_match, replace_with, policy }` referrer override rule saved with a profile.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ReferrerRule {
     pub url_match: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +119,7 @@ pub struct ReferrerRule {
 /// `Debug` hides everything that can hold a secret (proxy credentials,
 /// cookies and the external or fingerprint payloads), so a profile is safe to
 /// log.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct Profile {
     pub id: String,
     pub name: String,
@@ -130,6 +131,7 @@ pub struct Profile {
     #[serde(default)]
     pub engine: Engine,
     #[serde(default, deserialize_with = "deserialize_browser")]
+    #[specta(type = String)]
     pub browser: Browser,
     /// Optional managed or system browser core ID resolved at launch (see `browser_cores`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +140,7 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_path: Option<String>,
     #[serde(default)]
+    #[specta(type = String)]
     pub mode: DriverMode,
     pub user_agent: Option<String>,
     pub proxy: Option<String>,
@@ -155,12 +158,15 @@ pub struct Profile {
     pub cookies: Vec<BrowserCookie>,
     /// Full external profile parameters, when supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<serde_json::Value>)]
     pub external_profile: Option<ProfileParams>,
     /// Custom masking / anti-fingerprint settings for this profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<serde_json::Value>)]
     pub fingerprint: Option<seleniumbase_rs_stealth::identity::Fingerprint>,
     /// Optional persistent browser profile / `user-data-dir` path for Pure CDP and WebDriver launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<String>)]
     pub user_data_dir: Option<PathBuf>,
     /// Optional per-URL referrer header rules applied on start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -329,7 +335,7 @@ impl Profile {
 }
 
 /// Input payload for creating a profile.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct NewProfile {
     pub name: String,
     /// WebDriver URL; may be left out for a Pure CDP profile.
@@ -338,6 +344,7 @@ pub struct NewProfile {
     #[serde(default)]
     pub engine: Engine,
     #[serde(default, deserialize_with = "deserialize_browser")]
+    #[specta(type = String)]
     pub browser: Browser,
     /// Optional managed or system browser core ID resolved at launch (see `browser_cores`).
     #[serde(default)]
@@ -346,6 +353,7 @@ pub struct NewProfile {
     #[serde(default)]
     pub executable_path: Option<String>,
     #[serde(default)]
+    #[specta(type = String)]
     pub mode: DriverMode,
     pub user_agent: Option<String>,
     pub proxy: Option<String>,
@@ -361,12 +369,15 @@ pub struct NewProfile {
     pub folder_id: String,
     /// Raw external profile parameters (flags, fingerprints, storage, proxy, ...).
     #[serde(default, rename = "parameters")]
+    #[specta(type = Option<serde_json::Value>)]
     pub external_profile: Option<ProfileParams>,
     /// Custom masking / anti-fingerprint settings (partial payloads allowed).
     #[serde(default)]
+    #[specta(type = Option<serde_json::Value>)]
     pub fingerprint: Option<seleniumbase_rs_stealth::identity::Fingerprint>,
     /// Optional persistent browser profile / `user-data-dir` path for Pure CDP and WebDriver launches.
     #[serde(default)]
+    #[specta(type = Option<String>)]
     pub user_data_dir: Option<PathBuf>,
     /// Optional per-URL referrer override rules.
     #[serde(default)]
@@ -374,7 +385,7 @@ pub struct NewProfile {
 }
 
 /// Information returned after launching a profile.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Type)]
 pub struct SessionInfo {
     pub session_id: String,
     pub profile_id: String,
@@ -386,7 +397,7 @@ pub struct SessionInfo {
 /// A cookie as stored in a profile.
 ///
 /// The value is a credential, so `Debug` hides it.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct BrowserCookie {
     pub name: String,
     pub value: String,
@@ -414,9 +425,10 @@ impl fmt::Debug for BrowserCookie {
 }
 
 /// Body of a randomize request; every field is optional.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Type)]
 pub struct RandomizeRequest {
     /// The operating system the identity claims. Defaults to this machine's.
+    #[specta(type = Option<String>)]
     pub os: Option<seleniumbase_rs_stealth::identity::OsType>,
     /// Makes the identity reproducible: the same operating system and seed
     /// give the same identity. Defaults to a fresh random seed.
@@ -424,9 +436,10 @@ pub struct RandomizeRequest {
 }
 
 /// The identity a randomize request gave a profile.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Type)]
 pub struct Randomized {
     /// The operating system the identity claims.
+    #[specta(type = String)]
     pub os: seleniumbase_rs_stealth::identity::OsType,
     /// The seed that produced it. Pass it back to get the same identity again.
     pub seed: u64,
@@ -435,7 +448,7 @@ pub struct Randomized {
 }
 
 /// Whether the profile store is usable, for the app window to show.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Type)]
 pub struct StorageStatus {
     /// `true` when profiles are loaded and changes are saved.
     pub ok: bool,
@@ -514,76 +527,77 @@ pub struct StartProfileData {
     pub message: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct CreateTagRequest {
     pub name: String,
     pub color: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct Tag {
     pub id: String,
     pub name: String,
     pub color: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Type)]
 pub struct CloneProfileRequest {
     #[serde(default)]
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct CreateFolderRequest {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct Folder {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct RunScriptRequest {
     pub profile_ids: Vec<String>,
     pub script: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Type)]
 pub struct StopScriptRequest {
     #[serde(default)]
     pub task_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct LoadBrowserCoreRequest {
     pub id: String,
     #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]
+    #[specta(type = Option<String>)]
     pub path: Option<PathBuf>,
     #[serde(default)]
     pub url: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct DeleteBrowserCoreRequest {
     pub id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Workspace {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct CreateWorkspaceRequest {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Bookmark {
     pub id: String,
     pub profile_id: String,
@@ -695,7 +709,7 @@ mod tests {
                 "path": "/",
             }],
         }))
-        .unwrap()
+        .expect("deserialize JSON value")
     }
 
     #[test]
@@ -720,12 +734,13 @@ mod tests {
     #[test]
     fn the_engine_accepts_both_spellings_and_round_trips() {
         for spelling in ["PureCdp", "pure_cdp"] {
-            let engine: Engine = serde_json::from_value(serde_json::json!(spelling)).unwrap();
+            let engine: Engine = serde_json::from_value(serde_json::json!(spelling))
+                .expect("deserialize JSON value");
             assert_eq!(engine, Engine::PureCdp, "{spelling}");
         }
-        let json = serde_json::to_value(Engine::PureCdp).unwrap();
+        let json = serde_json::to_value(Engine::PureCdp).expect("serialize to JSON value");
         assert_eq!(
-            serde_json::from_value::<Engine>(json).unwrap(),
+            serde_json::from_value::<Engine>(json).expect("deserialize JSON value"),
             Engine::PureCdp
         );
         assert!(serde_json::from_value::<Engine>(serde_json::json!("Telnet")).is_err());
@@ -737,9 +752,9 @@ mod tests {
             "name": "Direct",
             "engine": "PureCdp",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
-        let profile = Profile::from_new("p".to_owned(), new).unwrap();
+        let profile = Profile::from_new("p".to_owned(), new).expect("construct profile from input");
 
         assert_eq!(profile.engine, Engine::PureCdp);
         assert!(profile.container_url.is_empty());
@@ -750,9 +765,10 @@ mod tests {
         let new: NewProfile = serde_json::from_value(serde_json::json!({
             "name": "Needs a server",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
-        let error = Profile::from_new("p".to_owned(), new).unwrap_err();
+        let error =
+            Profile::from_new("p".to_owned(), new).expect_err("Profile::from_new should fail");
 
         assert_eq!(error, ProfileValidationError::MissingWebDriverUrl);
         assert!(error.to_string().contains("WebDriver URL"), "{error}");
@@ -764,7 +780,7 @@ mod tests {
             "name": "   ",
             "container_url": "http://localhost:4444",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
         assert!(Profile::from_new("p".to_owned(), new).is_err());
     }
@@ -775,9 +791,9 @@ mod tests {
             "name": "Shop",
             "container_url": "http://localhost:4444",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
 
-        let profile = Profile::from_new("p".to_owned(), new).unwrap();
+        let profile = Profile::from_new("p".to_owned(), new).expect("construct profile from input");
 
         assert_eq!(profile.folder_id, "default");
         assert!(profile.cookies.is_empty());
@@ -790,7 +806,7 @@ mod tests {
             "engine": "PureCdp",
             "user_data_dir": "../escape",
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
         assert!(Profile::from_new("p".to_owned(), bad_dir).is_err());
 
         let bad_rule: NewProfile = serde_json::from_value(serde_json::json!({
@@ -798,7 +814,7 @@ mod tests {
             "engine": "PureCdp",
             "referrer_rules": [{ "url_match": "https://a.test/*", "replace_with": "bad\r\nheader" }],
         }))
-        .unwrap();
+        .expect("deserialize JSON value");
         assert!(Profile::from_new("p".to_owned(), bad_rule).is_err());
 
         let ok_prof: NewProfile = serde_json::from_value(serde_json::json!({
@@ -807,8 +823,9 @@ mod tests {
             "user_data_dir": "/tmp/sbrs-profile-persisted",
             "referrer_rules": [{ "url_match": "https://shop.example/*", "replace_with": "https://shop.example/" }],
         }))
-        .unwrap();
-        let created = Profile::from_new("p".to_owned(), ok_prof).unwrap();
+        .expect("deserialize JSON value");
+        let created =
+            Profile::from_new("p".to_owned(), ok_prof).expect("construct profile from input");
         assert_eq!(created.referrer_rules.len(), 1);
     }
 
@@ -898,5 +915,61 @@ mod tests {
             config.browser.geolocation,
             Some((52.52, 13.405, Some(DEFAULT_GEOLOCATION_ACCURACY_METERS)))
         );
+    }
+
+    #[test]
+    fn typescript_bindings_match_checked_in_types() {
+        use crate::browser_cores::{BrowserCore, BrowserCoreSource};
+        use crate::multi_login::{
+            MultiLoginAccount, MultiLoginContextResult, MultiLoginErrorEntry, MultiLoginReport,
+            MultiLoginRequest, MultiLoginSelectors, PairwiseIsolationEntry,
+        };
+
+        let types = specta::Types::default()
+            .register::<ApiStatus>()
+            .register::<Engine>()
+            .register::<ReferrerRule>()
+            .register::<Profile>()
+            .register::<NewProfile>()
+            .register::<SessionInfo>()
+            .register::<BrowserCookie>()
+            .register::<RandomizeRequest>()
+            .register::<Randomized>()
+            .register::<StorageStatus>()
+            .register::<Tag>()
+            .register::<Folder>()
+            .register::<Workspace>()
+            .register::<Bookmark>()
+            .register::<BrowserCoreSource>()
+            .register::<BrowserCore>()
+            .register::<MultiLoginSelectors>()
+            .register::<MultiLoginAccount>()
+            .register::<MultiLoginRequest>()
+            .register::<MultiLoginContextResult>()
+            .register::<PairwiseIsolationEntry>()
+            .register::<MultiLoginErrorEntry>()
+            .register::<MultiLoginReport>();
+        let remapped = specta_util::Remapper::new()
+            .dangerous_bigints_as_number()
+            .remap_types(types);
+        let exporter = specta_typescript::Typescript::default();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/generated_types.ts");
+        if std::env::var_os("SB_UPDATE_TYPES").is_some() {
+            exporter
+                .export_to(&path, &remapped, specta_serde::Format)
+                .expect("write ../src/generated_types.ts via specta");
+        }
+        let rendered = exporter
+            .export(&remapped, specta_serde::Format)
+            .expect("render TypeScript bindings via specta");
+        if path.exists() {
+            let existing =
+                std::fs::read_to_string(&path).expect("read checked-in generated_types.ts");
+            assert_eq!(
+                existing, rendered,
+                "src/generated_types.ts is out of date; run `bun run types` to regenerate via specta"
+            );
+        }
     }
 }

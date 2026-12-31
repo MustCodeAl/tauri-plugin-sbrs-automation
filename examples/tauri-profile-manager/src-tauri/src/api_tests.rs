@@ -101,7 +101,7 @@ async fn request_without_a_token_is_rejected() {
         .uri("/api/v1/profiles")
         .header(header::HOST, "127.0.0.1:45001")
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
@@ -116,7 +116,7 @@ async fn request_with_a_wrong_token_is_rejected() {
         .header(header::HOST, "127.0.0.1:45001")
         .header(header::AUTHORIZATION, "Bearer not-the-token")
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
@@ -132,7 +132,7 @@ async fn request_with_the_right_token_is_allowed() {
         .header(header::HOST, "127.0.0.1:45001")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
@@ -148,7 +148,7 @@ async fn rebound_host_header_is_rejected_even_with_a_valid_token() {
         .header(header::HOST, "attacker.example")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
@@ -167,7 +167,7 @@ async fn preflight_from_the_app_window_is_answered_without_a_token() {
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert!(
         res.status().is_success(),
@@ -193,7 +193,7 @@ async fn preflight_from_another_origin_is_refused() {
         .header(header::ORIGIN, "https://evil.example")
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert!(
         !res.status().is_success(),
@@ -218,7 +218,7 @@ async fn authenticated_response_to_the_app_window_carries_cors_headers() {
         .header(header::ORIGIN, "tauri://localhost")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
@@ -242,7 +242,7 @@ async fn foreign_origin_is_blocked_even_with_the_right_token() {
         .header(header::ORIGIN, "https://evil.example")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert!(
         !res.status().is_success(),
@@ -262,7 +262,7 @@ async fn session_start_needs_a_token_too() {
         .uri("/api/v1/profiles/any-id/start?url=https://evil.example")
         .header(header::HOST, "127.0.0.1:45001")
         .body(Body::empty())
-        .unwrap();
+        .expect("build HTTP request");
     let res = send(&router, req).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
@@ -312,11 +312,20 @@ async fn profile_crud() {
     .await;
     assert_eq!(create_res.status(), StatusCode::OK);
     let body = read_body_json(create_res).await;
-    let id = body["data"]["id"].as_str().unwrap().to_owned();
+    let id = body["data"]["id"]
+        .as_str()
+        .expect("JSON value should be a string")
+        .to_owned();
 
     let list_res = send(&router, get_req("/api/v1/profiles")).await;
     let list_body = read_body_json(list_res).await;
-    assert_eq!(list_body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_body["data"]
+            .as_array()
+            .expect("JSON value should be an array")
+            .len(),
+        1
+    );
 
     assert_eq!(
         send(&router, get_req(&format!("/api/v1/profiles/{id}")))
@@ -369,7 +378,12 @@ async fn tags_and_folders() {
 
     let list_res = send(&router, get_req("/api/v1/tags")).await;
     let body = read_body_json(list_res).await;
-    assert!(!body["data"].as_array().unwrap().is_empty());
+    assert!(
+        !body["data"]
+            .as_array()
+            .expect("JSON value should be an array")
+            .is_empty()
+    );
 }
 
 const FAKE_PASSPHRASE: &str = "fake-passphrase-for-tests";
@@ -389,7 +403,7 @@ async fn vault_state(dir: &std::path::Path) -> Arc<AppState> {
 
 #[tokio::test]
 async fn changes_made_through_the_api_survive_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create temp directory");
     let state = vault_state(dir.path()).await;
     let router = routes(Arc::clone(&state));
 
@@ -403,7 +417,10 @@ async fn changes_made_through_the_api_survive_a_restart() {
     .await;
     assert_eq!(created.status(), StatusCode::OK);
     let body = read_body_json(created).await;
-    let id = body["data"]["id"].as_str().unwrap().to_owned();
+    let id = body["data"]["id"]
+        .as_str()
+        .expect("JSON value should be a string")
+        .to_owned();
 
     let cookies = format!(
         r#"{{"profile_id":"{id}","cookies":[{{"name":"session","value":"{FAKE_COOKIE}","domain":".example.com","path":"/"}}]}}"#
@@ -447,7 +464,10 @@ async fn changes_made_through_the_api_survive_a_restart() {
         !names.contains(&"Container A (NYC)"),
         "a deleted profile came back: {names:?}"
     );
-    let renamed = profiles.iter().find(|p| p.name == "Renamed").unwrap();
+    let renamed = profiles
+        .iter()
+        .find(|p| p.name == "Renamed")
+        .expect("matching item should exist");
     assert_eq!(renamed.cookies.len(), 1);
     assert_eq!(renamed.cookies[0].value, FAKE_COOKIE);
     assert!(restarted.tags.lock().await.iter().any(|t| t.name == "Work"));
@@ -495,7 +515,7 @@ async fn a_locked_vault_answers_503_instead_of_an_empty_list() {
 
 #[tokio::test]
 async fn a_profile_the_vault_refuses_is_not_kept_in_memory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create temp directory");
     let state = vault_state(dir.path()).await;
     let before = state.profiles.lock().await.len();
     let router = routes(Arc::clone(&state));
@@ -599,7 +619,10 @@ async fn the_engine_can_be_changed_but_not_to_something_unknown() {
     )
     .await;
     let body = read_body_json(created).await;
-    let id = body["data"]["id"].as_str().unwrap().to_owned();
+    let id = body["data"]["id"]
+        .as_str()
+        .expect("JSON value should be a string")
+        .to_owned();
     let uri = format!("/api/v1/profiles/{id}");
 
     let switched = send(&router, json_post(&uri, r#"{"engine":"pure_cdp"}"#)).await;
@@ -625,7 +648,10 @@ async fn a_webdriver_profile_cannot_have_its_url_removed() {
     )
     .await;
     let body = read_body_json(created).await;
-    let id = body["data"]["id"].as_str().unwrap().to_owned();
+    let id = body["data"]["id"]
+        .as_str()
+        .expect("JSON value should be a string")
+        .to_owned();
 
     let response = send(
         &router,
@@ -684,9 +710,13 @@ async fn state_with_a_profile() -> (Arc<AppState>, String) {
         "name": "Subject",
         "container_url": "http://localhost:4444",
     }))
-    .unwrap();
-    let profile = Profile::from_new("subject".to_owned(), new).unwrap();
-    state.add_profile(profile).await.unwrap();
+    .expect("deserialize JSON value");
+    let profile =
+        Profile::from_new("subject".to_owned(), new).expect("construct profile from input");
+    state
+        .add_profile(profile)
+        .await
+        .expect("add profile to store");
     (state, "subject".to_owned())
 }
 
@@ -734,7 +764,12 @@ async fn randomizing_with_no_body_picks_the_os_and_seed_itself() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = read_body_json(response).await;
-    assert!(body["data"]["seed"].as_u64().unwrap() < 1 << 53);
+    assert!(
+        body["data"]["seed"]
+            .as_u64()
+            .expect("JSON value should be u64")
+            < 1 << 53
+    );
     assert!(body["data"]["os"].is_string());
 }
 
@@ -793,7 +828,7 @@ async fn randomizing_needs_the_api_token_like_everything_else() {
         .header(header::HOST, "127.0.0.1:45001")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{}"))
-        .unwrap();
+        .expect("build HTTP request");
 
     let res = send(&router, req).await;
 
@@ -843,21 +878,27 @@ async fn script_runner_stop_aborts_registered_task_and_reports_count() {
     assert_eq!(stop_body["data"]["stopped"], true);
     assert_eq!(stop_body["data"]["cancelled_count"], 1);
     assert!(*rx.borrow_and_update());
-    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        task.await
+            .expect_err("task task should fail")
+            .is_cancelled()
+    );
 }
 
 #[tokio::test]
 async fn browser_cores_register_list_reject_traversal_and_delete() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create temp directory");
     let cores_dir = dir.path().join("browser_cores");
     let bin = dir.path().join("fake-chrome");
-    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write test file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        let mut perms = std::fs::metadata(&bin)
+            .expect("read file metadata")
+            .permissions();
         perms.set_mode(0o755);
-        std::fs::set_permissions(&bin, perms).unwrap();
+        std::fs::set_permissions(&bin, perms).expect("set file permissions");
     }
 
     let state = Arc::new(AppState::with_cores_dir(cores_dir.clone()));
@@ -879,7 +920,9 @@ async fn browser_cores_register_list_reject_traversal_and_delete() {
     let list_res = send(&router, get_req("/api/v1/browser_cores")).await;
     assert_eq!(list_res.status(), StatusCode::OK);
     let list_body = read_body_json(list_res).await;
-    let cores = list_body["data"]["cores"].as_array().unwrap();
+    let cores = list_body["data"]["cores"]
+        .as_array()
+        .expect("JSON value should be an array");
     assert!(cores.iter().any(|c| c["id"] == "local-chrome"));
 
     let bad_delete = send(
@@ -889,7 +932,7 @@ async fn browser_cores_register_list_reject_traversal_and_delete() {
             .uri("/api/v1/delete_browser_core")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"id":"../escape"}"#))
-            .unwrap(),
+            .expect("build HTTP request"),
     )
     .await;
     assert_eq!(bad_delete.status(), StatusCode::BAD_REQUEST);
@@ -938,7 +981,10 @@ async fn bookmarks_import_and_export_round_trip() {
     assert_eq!(export_res.status(), StatusCode::OK);
     let export_body = read_body_json(export_res).await;
     assert_eq!(
-        export_body["data"]["bookmarks"].as_array().unwrap().len(),
+        export_body["data"]["bookmarks"]
+            .as_array()
+            .expect("JSON value should be an array")
+            .len(),
         2
     );
 }
@@ -957,7 +1003,9 @@ async fn workspaces_returns_seeded_default_and_persists_new_workspaces() {
     let list_res = send(&router, get_req("/api/v1/workspaces")).await;
     assert_eq!(list_res.status(), StatusCode::OK);
     let body = read_body_json(list_res).await;
-    let workspace_list = body["data"]["workspaces"].as_array().unwrap();
+    let workspace_list = body["data"]["workspaces"]
+        .as_array()
+        .expect("JSON value should be an array");
     assert!(workspace_list.iter().any(|w| w["id"] == "default"));
     assert!(workspace_list.iter().any(|w| w["name"] == "Staging"));
 }
@@ -976,7 +1024,10 @@ async fn auth_and_totp_endpoints_issue_real_tokens_and_verify_codes() {
     .await;
     assert_eq!(signin_res.status(), StatusCode::OK);
     let signin_body = read_body_json(signin_res).await;
-    let token = signin_body["data"]["token"].as_str().unwrap().to_owned();
+    let token = signin_body["data"]["token"]
+        .as_str()
+        .expect("JSON value should be a string")
+        .to_owned();
     assert_ne!(token, "dummy-token");
     assert!(token.contains('.'));
 
@@ -1000,7 +1051,9 @@ async fn auth_and_totp_endpoints_issue_real_tokens_and_verify_codes() {
     .await;
     assert_eq!(refresh_res.status(), StatusCode::OK);
     let refresh_body = read_body_json(refresh_res).await;
-    let refreshed_token = refresh_body["data"]["token"].as_str().unwrap();
+    let refreshed_token = refresh_body["data"]["token"]
+        .as_str()
+        .expect("JSON value should be a string");
     assert_ne!(refreshed_token, "dummy-token");
 
     let bad_refresh = send(
@@ -1013,8 +1066,12 @@ async fn auth_and_totp_endpoints_issue_real_tokens_and_verify_codes() {
     let setup_res = send(&router, json_post("/api/v1/2fa/setup", "{}")).await;
     assert_eq!(setup_res.status(), StatusCode::OK);
     let setup_body = read_body_json(setup_res).await;
-    let secret_b32 = setup_body["data"]["secret"].as_str().unwrap();
-    let otpauth_uri = setup_body["data"]["otpauth_uri"].as_str().unwrap();
+    let secret_b32 = setup_body["data"]["secret"]
+        .as_str()
+        .expect("JSON value should be a string");
+    let otpauth_uri = setup_body["data"]["otpauth_uri"]
+        .as_str()
+        .expect("JSON value should be a string");
     assert_ne!(secret_b32, "DUMMYSECRET");
     assert!(otpauth_uri.starts_with("otpauth://totp/"));
 
@@ -1025,8 +1082,13 @@ async fn auth_and_totp_endpoints_issue_real_tokens_and_verify_codes() {
     .await;
     assert_eq!(wrong_enable.status(), StatusCode::UNAUTHORIZED);
 
-    let secret = crate::auth::decode_base32(secret_b32).unwrap();
-    let code = crate::auth::generate_totp_at(&secret, crate::auth::current_unix_secs().unwrap(), 6);
+    let secret =
+        crate::auth::decode_base32(secret_b32).expect("auth::decode_base32 should succeed");
+    let code = crate::auth::generate_totp_at(
+        &secret,
+        crate::auth::current_unix_secs().expect("auth::current_unix_secs should succeed"),
+        6,
+    );
     let enable_res = send(
         &router,
         json_post("/api/v1/2fa/enable", &json!({ "code": code }).to_string()),
@@ -1115,7 +1177,7 @@ async fn profile_update_and_clone_accept_user_data_dir_referrer_rules_and_name()
     assert_eq!(
         updated_body["data"]["referrer_rules"]
             .as_array()
-            .unwrap()
+            .expect("JSON value should be an array")
             .len(),
         1
     );

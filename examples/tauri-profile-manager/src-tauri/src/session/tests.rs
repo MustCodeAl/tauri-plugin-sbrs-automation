@@ -68,7 +68,7 @@ async fn a_session_gets_its_own_context_and_a_tab_inside_it() {
 
     start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap();
+        .expect("start session or service");
 
     let contexts = mock.calls_to("Target.createBrowserContext");
     assert_eq!(contexts.len(), 1);
@@ -85,7 +85,9 @@ async fn the_proxy_goes_to_the_context_and_its_password_goes_nowhere_else() {
         "proxy": format!("http://alice:{FAKE_PROXY_PASSWORD}@proxy.example:8080"),
     }));
 
-    start(&browser, &profile, None).await.unwrap();
+    start(&browser, &profile, None)
+        .await
+        .expect("start session or service");
 
     let contexts = mock.calls_to("Target.createBrowserContext");
     assert_eq!(
@@ -104,7 +106,9 @@ async fn an_unusable_proxy_is_refused_before_anything_is_created() {
     let (browser, mock) = mocked();
     let profile = pure_cdp_profile(json!({ "proxy": format!("alice:{FAKE_PROXY_PASSWORD}@") }));
 
-    let error = start(&browser, &profile, None).await.unwrap_err();
+    let error = start(&browser, &profile, None)
+        .await
+        .expect_err("start should fail");
 
     assert_eq!(error.stage(), Stage::Launch);
     assert!(!error.to_string().contains(FAKE_PROXY_PASSWORD), "{error}");
@@ -117,7 +121,7 @@ async fn a_blank_proxy_means_no_proxy() {
 
     start(&browser, &pure_cdp_profile(json!({ "proxy": "   " })), None)
         .await
-        .unwrap();
+        .expect("start session or service");
 
     let contexts = mock.calls_to("Target.createBrowserContext");
     assert!(contexts[0].params.get("proxyServer").is_none());
@@ -128,7 +132,9 @@ async fn the_location_is_allowed_in_the_context_and_reported() {
     let (browser, mock) = mocked();
     let profile = pure_cdp_profile(json!({ "latitude": 51.5, "longitude": -0.12 }));
 
-    start(&browser, &profile, None).await.unwrap();
+    start(&browser, &profile, None)
+        .await
+        .expect("start session or service");
 
     let grants = mock.calls_to("Browser.grantPermissions");
     assert_eq!(grants.len(), 1);
@@ -147,7 +153,7 @@ async fn no_location_means_no_geolocation_calls() {
 
     start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap();
+        .expect("start session or service");
 
     assert!(mock.calls_to("Emulation.setGeolocationOverride").is_empty());
     assert!(mock.calls_to("Browser.grantPermissions").is_empty());
@@ -167,7 +173,7 @@ async fn the_locale_and_the_language_header_are_set_when_there_is_no_fingerprint
         None,
     )
     .await
-    .unwrap();
+    .expect("start session or service");
 
     let locale = mock.calls_to("Emulation.setLocaleOverride");
     assert_eq!(locale.len(), 1);
@@ -195,13 +201,13 @@ async fn a_fingerprint_is_installed_before_the_page_loads_anything() {
     let (browser, mock) = mocked();
     let fingerprint = Fingerprint::randomized(OsType::Macos, 7);
     let profile = pure_cdp_profile(json!({
-        "fingerprint": serde_json::to_value(&fingerprint).unwrap(),
+        "fingerprint": serde_json::to_value(&fingerprint).expect("serialize to JSON value"),
         "locale": "fr-FR",
     }));
 
     start(&browser, &profile, Some("https://example.com/"))
         .await
-        .unwrap();
+        .expect("start session or service");
 
     let script = session_script(&fingerprint);
     let installed = mock
@@ -239,12 +245,14 @@ async fn a_fingerprints_proxy_password_is_never_sent_as_a_header() {
             save_traffic: false,
         })
         .build()
-        .unwrap();
+        .expect("build instance");
     let profile = pure_cdp_profile(json!({
-        "fingerprint": serde_json::to_value(&fingerprint).unwrap(),
+        "fingerprint": serde_json::to_value(&fingerprint).expect("serialize to JSON value"),
     }));
 
-    start(&browser, &profile, None).await.unwrap();
+    start(&browser, &profile, None)
+        .await
+        .expect("start session or service");
 
     assert!(mock.calls_to("Network.setExtraHTTPHeaders").is_empty());
     assert!(
@@ -271,7 +279,7 @@ async fn saved_cookies_are_set_in_the_tab_before_the_start_page() {
 
     start(&browser, &profile, Some("https://example.com/"))
         .await
-        .unwrap();
+        .expect("start session or service");
 
     let set = mock.calls_to("Network.setCookies");
     assert_eq!(set.len(), 1);
@@ -293,7 +301,7 @@ async fn without_a_start_url_nothing_is_opened() {
 
     start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap();
+        .expect("start session or service");
 
     assert!(mock.calls_to("Page.navigate").is_empty());
 }
@@ -306,7 +314,9 @@ async fn a_failed_step_disposes_the_context_and_names_the_stage() {
         "cookies": [{ "name": "a", "value": "b", "domain": "example.com", "path": "/" }],
     }));
 
-    let error = start(&browser, &profile, None).await.unwrap_err();
+    let error = start(&browser, &profile, None)
+        .await
+        .expect_err("start should fail");
 
     assert_eq!(error.stage(), Stage::Cookies);
     assert_eq!(error.code(), "COOKIE_FAILED");
@@ -321,7 +331,9 @@ async fn a_failing_override_is_an_override_error_that_names_the_command() {
     mock.fail("Emulation.setGeolocationOverride", "denied");
     let profile = pure_cdp_profile(json!({ "latitude": 1.0, "longitude": 2.0 }));
 
-    let error = start(&browser, &profile, None).await.unwrap_err();
+    let error = start(&browser, &profile, None)
+        .await
+        .expect_err("start should fail");
 
     assert_eq!(error.stage(), Stage::Overrides);
     assert!(error.to_string().contains("geolocation"), "{error}");
@@ -334,7 +346,7 @@ async fn a_context_the_browser_refuses_is_a_launch_error() {
 
     let error = start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap_err();
+        .expect_err("start should fail");
 
     assert_eq!(error.stage(), Stage::Launch);
     assert!(mock.calls_to("Target.disposeBrowserContext").is_empty());
@@ -351,7 +363,7 @@ async fn a_failing_start_page_is_an_open_error() {
         Some("https://nowhere.invalid/"),
     )
     .await
-    .unwrap_err();
+    .expect_err("start should fail");
 
     assert_eq!(error.stage(), Stage::Open);
 }
@@ -361,10 +373,10 @@ async fn quitting_disposes_the_context_and_closes_the_browser() {
     let (browser, mock) = mocked();
     let session = start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap();
+        .expect("start session or service");
     let mut session = Session::PureCdp(Box::new(session));
 
-    session.quit().await.unwrap();
+    session.quit().await.expect("quit session");
 
     assert_eq!(mock.calls_to("Target.disposeBrowserContext").len(), 1);
     assert!(!browser.is_connected());
@@ -377,11 +389,17 @@ async fn a_session_navigates_runs_scripts_and_sets_cookies() {
     let mut session = Session::PureCdp(Box::new(
         start(&browser, &pure_cdp_profile(json!({})), None)
             .await
-            .unwrap(),
+            .expect("start session or service"),
     ));
 
-    session.open("https://example.com/next").await.unwrap();
-    let answer = session.execute_script("6 * 7").await.unwrap();
+    session
+        .open("https://example.com/next")
+        .await
+        .expect("open file or resource");
+    let answer = session
+        .execute_script("6 * 7")
+        .await
+        .expect("execute script");
     session
         .set_cookies(&[BrowserCookie {
             name: "a".into(),
@@ -394,22 +412,28 @@ async fn a_session_navigates_runs_scripts_and_sets_cookies() {
             same_site: String::new(),
         }])
         .await
-        .unwrap();
-    session.set_geolocation(1.0, 2.0, 5.0).await.unwrap();
+        .expect("set cookies");
+    session
+        .set_geolocation(1.0, 2.0, 5.0)
+        .await
+        .expect("set geolocation should succeed");
 
     assert_eq!(answer, "42");
     let navigated = mock.calls_to("Page.navigate");
     assert_eq!(
-        navigated.last().unwrap().params["url"],
+        navigated.last().expect("slice should be non-empty").params["url"],
         "https://example.com/next"
     );
     assert_eq!(mock.calls_to("Network.setCookies").len(), 1);
     let location = mock.calls_to("Emulation.setGeolocationOverride");
-    assert_eq!(location.last().unwrap().params["accuracy"], 5.0);
+    assert_eq!(
+        location.last().expect("slice should be non-empty").params["accuracy"],
+        5.0
+    );
     assert_eq!(
         mock.calls_to("Browser.grantPermissions")
             .last()
-            .unwrap()
+            .expect("slice should be non-empty")
             .params["browserContextId"],
         "CTX1",
         "a location set after launch needs the permission too"
@@ -422,14 +446,17 @@ async fn a_screenshot_is_saved_as_a_png_file() {
     mock.reply("Page.captureScreenshot", json!({ "data": "UE5HREFUQQ==" }));
     let session = start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+        .expect("start session or service");
+    let dir = tempfile::tempdir().expect("create temp directory");
 
-    let path = session.screenshot_into(dir.path()).await.unwrap();
+    let path = session
+        .screenshot_into(dir.path())
+        .await
+        .expect("capture screenshot");
 
     assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
     assert!(path.starts_with(dir.path()));
-    assert_eq!(std::fs::read(&path).unwrap(), b"PNGDATA");
+    assert_eq!(std::fs::read(&path).expect("read file bytes"), b"PNGDATA");
 }
 
 #[tokio::test]
@@ -438,7 +465,7 @@ async fn the_endpoint_of_a_pure_cdp_session_is_the_browsers_own() {
     let session = Session::PureCdp(Box::new(
         start(&browser, &pure_cdp_profile(json!({})), None)
             .await
-            .unwrap(),
+            .expect("start session or service"),
     ));
 
     let (port, address) = session.debug_endpoint().expect("an endpoint");
@@ -454,7 +481,11 @@ fn launch_options_follow_the_profile_and_leave_the_proxy_to_the_context() {
         "proxy": format!("http://alice:{FAKE_PROXY_PASSWORD}@proxy.example:8080"),
     }));
 
-    let options = launch_options(&profile, &build_config(&profile).unwrap()).unwrap();
+    let options = launch_options(
+        &profile,
+        &build_config(&profile).expect("build configuration"),
+    )
+    .expect("launch options should succeed");
 
     assert!(options.is_headless());
     assert!(
@@ -467,7 +498,11 @@ fn launch_options_follow_the_profile_and_leave_the_proxy_to_the_context() {
 fn a_headed_profile_launches_headed() {
     let profile = pure_cdp_profile(json!({ "headless": false }));
 
-    let options = launch_options(&profile, &build_config(&profile).unwrap()).unwrap();
+    let options = launch_options(
+        &profile,
+        &build_config(&profile).expect("build configuration"),
+    )
+    .expect("launch options should succeed");
 
     assert!(!options.is_headless());
 }
@@ -567,8 +602,8 @@ fn launch_options_apply_user_data_dir_and_referrer_rules_compile() {
             }
         ]
     }));
-    let config = build_config(&profile).unwrap();
-    let options = launch_options(&profile, &config).unwrap();
+    let config = build_config(&profile).expect("build configuration");
+    let options = launch_options(&profile, &config).expect("launch options should succeed");
     let dbg = format!("{options:?}");
     assert!(
         dbg.contains("/tmp/sbrs-profile-persistent"),
@@ -748,8 +783,11 @@ async fn snapshot_state_captures_cookies_and_local_storage_and_restores_on_next_
 
     let session = start(&browser, &pure_cdp_profile(json!({})), None)
         .await
-        .unwrap();
-    let snapshot = session.snapshot_state().await.unwrap();
+        .expect("start session or service");
+    let snapshot = session
+        .snapshot_state()
+        .await
+        .expect("snapshot state should succeed");
     assert_eq!(snapshot.cookies.len(), 1);
     assert_eq!(snapshot.cookies[0].name, "sid");
     assert_eq!(snapshot.cookies[0].value, FAKE_COOKIE);
@@ -769,7 +807,7 @@ async fn snapshot_state_captures_cookies_and_local_storage_and_restores_on_next_
 
     start(&browser2, &restored, Some("https://example.com/dashboard"))
         .await
-        .unwrap();
+        .expect("start session or service");
 
     let set_cookies = mock2.calls_to("Network.setCookies");
     assert_eq!(set_cookies.len(), 1);
@@ -886,21 +924,33 @@ async fn real_chrome_end_to_end() {
     let mut session = Session::launch_with_cores_dir(&profile, Some(url), None)
         .await
         .expect("Chrome should launch");
-    let title = session.execute_script("document.title").await.unwrap();
-    let language = session.execute_script("navigator.language").await.unwrap();
+    let title = session
+        .execute_script("document.title")
+        .await
+        .expect("execute script");
+    let language = session
+        .execute_script("navigator.language")
+        .await
+        .expect("execute script");
     let intl = session
         .execute_script("Intl.DateTimeFormat().resolvedOptions().locale")
         .await
-        .unwrap();
-    let user_agent = session.execute_script("navigator.userAgent").await.unwrap();
+        .expect("execute script");
+    let user_agent = session
+        .execute_script("navigator.userAgent")
+        .await
+        .expect("execute script");
     let (port, address) = session.debug_endpoint().expect("an endpoint");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create temp directory");
     let shot = match &session {
-        Session::PureCdp(cdp_session) => cdp_session.screenshot_into(dir.path()).await.unwrap(),
+        Session::PureCdp(cdp_session) => cdp_session
+            .screenshot_into(dir.path())
+            .await
+            .expect("capture screenshot"),
         Session::WebDriver(_) => unreachable!(),
     };
-    let size = std::fs::metadata(&shot).unwrap().len();
-    session.quit().await.unwrap();
+    let size = std::fs::metadata(&shot).expect("read file metadata").len();
+    session.quit().await.expect("quit session");
 
     assert_eq!(title, "\"hello\"");
     assert_eq!(language, "\"fr-FR\"");

@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn the_answer_is_the_window_after_the_change_landed_not_before() {
         let (clock, sim) = setup(|sim| sim);
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
         assert_eq!((rect.x, rect.y), (0.0, MENU_BAR));
     }
@@ -717,39 +717,45 @@ mod tests {
     #[test]
     fn a_window_that_is_full_screen_is_resized_after_it_has_left() {
         let (clock, sim) = setup(Sim::starting_full_screen);
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
-        assert!(!sim.flags().unwrap().fullscreen);
+        assert!(!sim.flags().expect("read window flags").fullscreen);
     }
 
     #[test]
     fn a_maximized_window_is_resized_after_it_has_left_that_state() {
         let (clock, sim) = setup(Sim::starting_maximized);
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
-        assert_eq!(sim.flags().unwrap(), WindowFlags::default());
+        assert_eq!(
+            sim.flags().expect("read window flags"),
+            WindowFlags::default()
+        );
     }
 
     #[test]
     fn a_window_that_comes_back_maximized_from_full_screen_is_restored_again() {
         let (clock, sim) = setup(|sim| sim.starting_full_screen().coming_back_maximized());
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
-        assert_eq!(sim.flags().unwrap(), WindowFlags::default());
+        assert_eq!(
+            sim.flags().expect("read window flags"),
+            WindowFlags::default()
+        );
     }
 
     #[test]
     fn a_minimized_window_is_brought_back_and_resized() {
         let (clock, sim) = setup(Sim::starting_minimized);
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
-        assert!(!sim.flags().unwrap().minimized);
+        assert!(!sim.flags().expect("read window flags").minimized);
     }
 
     #[test]
     fn a_resize_the_window_lost_is_asked_again() {
         let (clock, sim) = setup(|sim| sim.losing_the_first_resizes(1));
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
         assert_eq!(sim.state.borrow().resizes_asked, 2);
     }
@@ -757,7 +763,7 @@ mod tests {
     #[test]
     fn a_size_the_system_refuses_is_answered_as_it_is_and_after_a_bounded_wait() {
         let (clock, sim) = setup(Sim::refusing_sizes);
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (START.width, START.height));
         let asked = sim.state.borrow().resizes_asked;
         assert!((3..=10).contains(&asked), "asked {asked} times");
@@ -777,7 +783,7 @@ mod tests {
             width: None,
             height: None,
         };
-        let rect = set_rect(&sim, &*clock, request).unwrap();
+        let rect = set_rect(&sim, &*clock, request).expect("set window rect");
         assert_eq!((rect.x, rect.y), (10.0, MENU_BAR));
         assert_eq!((rect.width, rect.height), (START.width, START.height));
         assert!(
@@ -797,7 +803,7 @@ mod tests {
             width: Some(900.0),
             height: None,
         };
-        let rect = set_rect(&sim, &*clock, request).unwrap();
+        let rect = set_rect(&sim, &*clock, request).expect("set window rect");
         assert_eq!(
             (rect.x, rect.y, rect.width, rect.height),
             (START.x, START.y, 900.0, START.height)
@@ -813,16 +819,19 @@ mod tests {
             width: None,
             height: None,
         };
-        let rect = set_rect(&sim, &*clock, request).unwrap();
-        assert_eq!(sim.flags().unwrap(), WindowFlags::default());
+        let rect = set_rect(&sim, &*clock, request).expect("set window rect");
+        assert_eq!(
+            sim.flags().expect("read window flags"),
+            WindowFlags::default()
+        );
         assert_eq!((rect.width, rect.height), (START.width, START.height));
     }
 
     #[test]
     fn maximize_leaves_full_screen_first_and_answers_with_the_maximized_window() {
         let (clock, sim) = setup(Sim::starting_full_screen);
-        let rect = maximize(&sim, &*clock).unwrap();
-        let flags = sim.flags().unwrap();
+        let rect = maximize(&sim, &*clock).expect("maximize window");
+        let flags = sim.flags().expect("read window flags");
         assert!(flags.maximized && !flags.fullscreen);
         assert_eq!((rect.width, rect.height), (1680.0, 929.0));
     }
@@ -830,15 +839,15 @@ mod tests {
     #[test]
     fn minimize_answers_once_the_window_is_minimized() {
         let (clock, sim) = setup(|sim| sim);
-        minimize(&sim, &*clock).unwrap();
-        assert!(sim.flags().unwrap().minimized);
+        minimize(&sim, &*clock).expect("minimize window");
+        assert!(sim.flags().expect("read window flags").minimized);
     }
 
     #[test]
     fn fullscreen_answers_with_the_screen_once_the_window_is_full_screen() {
         let (clock, sim) = setup(|sim| sim);
-        let rect = fullscreen(&sim, &*clock).unwrap();
-        assert!(sim.flags().unwrap().fullscreen);
+        let rect = fullscreen(&sim, &*clock).expect("fullscreen window");
+        assert!(sim.flags().expect("read window flags").fullscreen);
         assert_eq!((rect.width, rect.height), (SCREEN.width, SCREEN.height));
     }
 
@@ -851,7 +860,7 @@ mod tests {
             sim.starting_full_screen()
                 .holding_its_frame_while_it_leaves()
         });
-        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        let rect = set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!((rect.width, rect.height), (900.0, 700.0));
         assert!(
             clock.now() <= STATE_TIMEOUT + RECT_TIMEOUT,
@@ -869,7 +878,7 @@ mod tests {
             width: None,
             height: None,
         };
-        let rect = set_rect(&sim, &*clock, request).unwrap();
+        let rect = set_rect(&sim, &*clock, request).expect("set window rect");
         assert_eq!((rect.x, rect.y), (10.0, 200.0));
         assert_eq!(sim.state.borrow().moves_asked, 2);
     }
@@ -877,7 +886,7 @@ mod tests {
     #[test]
     fn a_window_that_does_not_leave_full_screen_is_asked_once_and_used_as_it_is() {
         let (clock, sim) = setup(|sim| sim.starting_full_screen().never_leaving_full_screen());
-        set_rect(&sim, &*clock, all(900.0, 700.0)).unwrap();
+        set_rect(&sim, &*clock, all(900.0, 700.0)).expect("set window rect");
         assert_eq!(sim.state.borrow().leaves_asked, 1);
         assert!(
             clock.now() <= STATE_TIMEOUT + RECT_TIMEOUT + Duration::from_millis(200),

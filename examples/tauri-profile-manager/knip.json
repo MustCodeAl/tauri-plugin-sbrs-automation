@@ -1,16 +1,21 @@
 {
   "$schema": "https://unpkg.com/knip@5/overview/schema.json",
   "entry": [
-    "src/main.js",
-    "src/toolbar.js"
+    "src/main.ts",
+    "src/toolbar.ts"
   ],
   "project": [
-    "src/**/*.js"
+    "src/**/*.ts"
+  ],
+  "ignore": [
+    "public/**"
   ],
   "ignoreDependencies": [
     "@tauri-apps/cli"
   ],
   "ignoreBinaries": [
-    "tauri"
+    "tauri",
+    "bun",
+    "tsc"
   ]
 }

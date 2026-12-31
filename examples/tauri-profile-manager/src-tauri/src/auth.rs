@@ -473,8 +473,14 @@ mod tests {
         let raw = b"12345678901234567890";
         let encoded = encode_base32(raw);
         assert_eq!(encoded, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
-        assert_eq!(decode_base32(&encoded).unwrap(), raw);
-        assert_eq!(decode_base32(&encoded.to_lowercase()).unwrap(), raw);
+        assert_eq!(
+            decode_base32(&encoded).expect("decode base32 should succeed"),
+            raw
+        );
+        assert_eq!(
+            decode_base32(&encoded.to_lowercase()).expect("decode base32 should succeed"),
+            raw
+        );
         assert!(decode_base32("").is_err());
         assert!(decode_base32("INVALID!1").is_err());
     }
@@ -509,35 +515,46 @@ mod tests {
 
     #[test]
     fn password_hash_and_verification_succeed_only_for_matching_password() {
-        let (salt, hash) = hash_password("correct-horse-battery").unwrap();
-        assert!(verify_password("correct-horse-battery", &salt, &hash).unwrap());
-        assert!(!verify_password("wrong-password", &salt, &hash).unwrap());
+        let (salt, hash) =
+            hash_password("correct-horse-battery").expect("hash password should succeed");
+        assert!(verify_password("correct-horse-battery", &salt, &hash).expect("verify password"));
+        assert!(!verify_password("wrong-password", &salt, &hash).expect("verify password"));
     }
 
     #[test]
     fn session_signer_verifies_valid_tokens_and_rejects_tampering_or_expiry() {
         let signer = SessionSigner::from_bytes([7u8; 32]);
-        let token = signer.issue_token_at("alice", 1000, 1800).unwrap();
+        let token = signer
+            .issue_token_at("alice", 1000, 1800)
+            .expect("issue token at should succeed");
 
-        let claims = signer.verify_token_at(&token, 1500).unwrap();
+        let claims = signer
+            .verify_token_at(&token, 1500)
+            .expect("verify auth token");
         assert_eq!(claims.sub, "alice");
         assert_eq!(claims.iat, 1000);
         assert_eq!(claims.exp, 2800);
 
-        let expired = signer.verify_token_at(&token, 2800).unwrap_err();
+        let expired = signer
+            .verify_token_at(&token, 2800)
+            .expect_err("verify token at should fail");
         assert_eq!(expired, AuthError::ExpiredToken);
 
         let mut tampered = token.clone();
-        let last = tampered.pop().unwrap();
+        let last = tampered.pop().expect("collection should be non-empty");
         tampered.push(if last == 'A' { 'B' } else { 'A' });
         assert_eq!(
-            signer.verify_token_at(&tampered, 1500).unwrap_err(),
+            signer
+                .verify_token_at(&tampered, 1500)
+                .expect_err("verify token at should fail"),
             AuthError::InvalidToken
         );
 
         let other_signer = SessionSigner::from_bytes([9u8; 32]);
         assert_eq!(
-            other_signer.verify_token_at(&token, 1500).unwrap_err(),
+            other_signer
+                .verify_token_at(&token, 1500)
+                .expect_err("verify token at should fail"),
             AuthError::InvalidToken
         );
     }

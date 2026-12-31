@@ -672,8 +672,8 @@ mod tests {
             "name": name,
             "container_url": "http://localhost:4444",
         }))
-        .unwrap();
-        Profile::from_new(id.to_owned(), new).unwrap()
+        .expect("deserialize JSON value");
+        Profile::from_new(id.to_owned(), new).expect("construct profile from input")
     }
 
     async fn vault_state(dir: &std::path::Path) -> AppState {
@@ -685,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_vault_is_written_before_the_list_so_a_failed_write_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let state = vault_state(dir.path()).await;
         let before = state.profiles.lock().await.len();
 
@@ -693,7 +693,7 @@ mod tests {
         let error = state
             .add_profile(new_profile(&"x".repeat(300), "Too long"))
             .await
-            .unwrap_err();
+            .expect_err("add profile should fail");
 
         assert!(matches!(error, PersistError::Failed(_)), "{error}");
         assert_eq!(state.profiles.lock().await.len(), before);
@@ -702,8 +702,14 @@ mod tests {
     #[tokio::test]
     async fn the_same_os_and_seed_give_the_same_coherent_identity() {
         let state = AppState::new();
-        state.add_profile(new_profile("a", "A")).await.unwrap();
-        state.add_profile(new_profile("b", "B")).await.unwrap();
+        state
+            .add_profile(new_profile("a", "A"))
+            .await
+            .expect("add profile to store");
+        state
+            .add_profile(new_profile("b", "B"))
+            .await
+            .expect("add profile to store");
         let request = RandomizeRequest {
             os: Some(OsType::Macos),
             seed: Some(7),
@@ -712,15 +718,19 @@ mod tests {
         let first = state
             .randomize_fingerprint("a", request.clone())
             .await
-            .unwrap()
-            .unwrap();
+            .expect("randomize fingerprint")
+            .expect("randomized profile should be present");
         let second = state
             .randomize_fingerprint("b", request)
             .await
-            .unwrap()
-            .unwrap();
+            .expect("randomize fingerprint")
+            .expect("randomized profile should be present");
 
-        let fingerprint = first.profile.fingerprint.as_ref().unwrap();
+        let fingerprint = first
+            .profile
+            .fingerprint
+            .as_ref()
+            .expect("expected Some value");
         assert!(fingerprint.validate().is_coherent());
         assert_eq!(first.profile.fingerprint, second.profile.fingerprint);
         assert_eq!((first.os, first.seed), (OsType::Macos, 7));
@@ -734,18 +744,21 @@ mod tests {
     #[tokio::test]
     async fn without_a_request_this_machines_os_and_a_fresh_seed_are_used() {
         let state = AppState::new();
-        state.add_profile(new_profile("a", "A")).await.unwrap();
+        state
+            .add_profile(new_profile("a", "A"))
+            .await
+            .expect("add profile to store");
 
         let first = state
             .randomize_fingerprint("a", RandomizeRequest::default())
             .await
-            .unwrap()
-            .unwrap();
+            .expect("randomize fingerprint")
+            .expect("randomized profile should be present");
         let second = state
             .randomize_fingerprint("a", RandomizeRequest::default())
             .await
-            .unwrap()
-            .unwrap();
+            .expect("randomize fingerprint")
+            .expect("randomized profile should be present");
 
         assert_eq!(first.os, host_os());
         assert_ne!(first.seed, second.seed, "each request draws its own seed");
@@ -756,9 +769,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_randomized_identity_survives_the_vault() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let state = vault_state(dir.path()).await;
-        state.add_profile(new_profile("a", "A")).await.unwrap();
+        state
+            .add_profile(new_profile("a", "A"))
+            .await
+            .expect("add profile to store");
         let randomized = state
             .randomize_fingerprint(
                 "a",
@@ -768,14 +784,17 @@ mod tests {
                 },
             )
             .await
-            .unwrap()
-            .unwrap();
+            .expect("randomize fingerprint")
+            .expect("randomized profile should be present");
         drop(state);
 
         let reopened = vault_state(dir.path()).await;
 
         let profiles = reopened.profiles.lock().await;
-        let stored = profiles.iter().find(|p| p.id == "a").unwrap();
+        let stored = profiles
+            .iter()
+            .find(|p| p.id == "a")
+            .expect("matching item should exist");
         assert_eq!(stored.fingerprint, randomized.profile.fingerprint);
     }
 
@@ -787,7 +806,10 @@ mod tests {
             .randomize_fingerprint("ghost", RandomizeRequest::default())
             .await;
 
-        assert_eq!(outcome.unwrap().map(|r| r.seed), None);
+        assert_eq!(
+            outcome.expect("outcome should succeed").map(|r| r.seed),
+            None
+        );
     }
 
     #[tokio::test]
@@ -802,7 +824,7 @@ mod tests {
         let error = state
             .randomize_fingerprint("a", RandomizeRequest::default())
             .await
-            .unwrap_err();
+            .expect_err("randomize fingerprint should fail");
 
         assert_eq!(error, PersistError::Unavailable("locked".to_owned()));
     }
@@ -813,12 +835,12 @@ mod tests {
         state
             .add_profile(new_profile("same", "First"))
             .await
-            .unwrap();
+            .expect("add profile to store");
 
         let error = state
             .add_profile(new_profile("same", "Second"))
             .await
-            .unwrap_err();
+            .expect_err("add profile should fail");
 
         assert!(matches!(error, PersistError::Failed(_)), "{error}");
         let profiles = state.profiles.lock().await;
@@ -828,18 +850,28 @@ mod tests {
 
     #[tokio::test]
     async fn updating_or_deleting_something_missing_reports_false_and_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let state = vault_state(dir.path()).await;
 
         assert!(
             !state
                 .update_profile(new_profile("ghost", "Ghost"))
                 .await
-                .unwrap()
+                .expect("update profile")
         );
-        assert!(!state.delete_profile("ghost").await.unwrap());
-        assert!(!state.delete_tag("ghost").await.unwrap());
-        assert!(!state.delete_folder("ghost").await.unwrap());
+        assert!(!state.delete_profile("ghost").await.expect("delete profile"));
+        assert!(
+            !state
+                .delete_tag("ghost")
+                .await
+                .expect("delete tag should succeed")
+        );
+        assert!(
+            !state
+                .delete_folder("ghost")
+                .await
+                .expect("delete folder should succeed")
+        );
 
         drop(state);
         let again = vault_state(dir.path()).await;
@@ -888,29 +920,42 @@ mod tests {
         assert_eq!(state.stop_script_tasks(Some("unknown")).await, 0);
         assert_eq!(state.stop_script_tasks(Some("task-1")).await, 1);
         assert!(*rx1.borrow_and_update());
-        assert!(handle1.await.unwrap_err().is_cancelled());
+        assert!(
+            handle1
+                .await
+                .expect_err("handle1 task should fail")
+                .is_cancelled()
+        );
         assert!(!*rx2.borrow());
 
         assert_eq!(state.stop_script_tasks(None).await, 1);
         assert!(*rx2.borrow_and_update());
-        assert!(handle2.await.unwrap_err().is_cancelled());
+        assert!(
+            handle2
+                .await
+                .expect_err("handle2 task should fail")
+                .is_cancelled()
+        );
         assert_eq!(state.stop_script_tasks(None).await, 0);
     }
 
     #[tokio::test]
     async fn bookmarks_and_workspaces_persist_in_vault_and_reject_bad_inputs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let state = vault_state(dir.path()).await;
         state
             .add_profile(new_profile("p1", "Profile 1"))
             .await
-            .unwrap();
+            .expect("add profile to store");
 
         let ws = Workspace {
             id: "ws-1".into(),
             name: "Research".into(),
         };
-        state.add_workspace(ws.clone()).await.unwrap();
+        state
+            .add_workspace(ws.clone())
+            .await
+            .expect("add workspace should succeed");
 
         let imported = state
             .import_bookmarks(
@@ -924,7 +969,7 @@ mod tests {
                 }],
             )
             .await
-            .unwrap();
+            .expect("import bookmarks should succeed");
         assert_eq!(imported.len(), 1);
 
         let bad_url = state
@@ -939,19 +984,22 @@ mod tests {
                 }],
             )
             .await
-            .unwrap_err();
+            .expect_err("import bookmarks should fail");
         assert!(matches!(bad_url, BookmarkError::Invalid(_)));
 
         drop(state);
         let reopened = vault_state(dir.path()).await;
         assert!(reopened.workspaces.lock().await.contains(&ws));
-        let exported = reopened.export_bookmarks(Some("p1")).await.unwrap();
+        let exported = reopened
+            .export_bookmarks(Some("p1"))
+            .await
+            .expect("export bookmarks should succeed");
         assert_eq!(exported, imported);
     }
 
     #[tokio::test]
     async fn close_session_persists_pure_cdp_cookies_into_vault() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temp directory");
         let state = vault_state(dir.path()).await;
         let profile: Profile = serde_json::from_value(serde_json::json!({
             "id": "p-cdp",
@@ -959,8 +1007,11 @@ mod tests {
             "engine": "PureCdp",
             "headless": true
         }))
-        .unwrap();
-        state.add_profile(profile.clone()).await.unwrap();
+        .expect("deserialize JSON value");
+        state
+            .add_profile(profile.clone())
+            .await
+            .expect("add profile to store");
 
         let (browser, mock) = seleniumbase_rs::sb_cdp::Browser::new_mocked();
         mock.reply(
@@ -986,11 +1037,11 @@ mod tests {
             }),
         );
 
-        let config = crate::models::build_config(&profile).unwrap();
+        let config = crate::models::build_config(&profile).expect("build configuration");
         let cdp_session =
             crate::session::PureCdpSession::start_for_browser(browser, &profile, &config, None)
                 .await
-                .unwrap();
+                .expect("PureCdpSession::start_for_browser should succeed");
         let sid = make_session_id();
         state
             .sessions
@@ -1008,12 +1059,20 @@ mod tests {
             },
         );
 
-        assert!(state.close_session(&sid).await.unwrap());
+        assert!(
+            state
+                .close_session(&sid)
+                .await
+                .expect("close session should succeed")
+        );
         drop(state);
 
         let reopened = vault_state(dir.path()).await;
         let profiles = reopened.profiles.lock().await;
-        let saved = profiles.iter().find(|p| p.id == "p-cdp").unwrap();
+        let saved = profiles
+            .iter()
+            .find(|p| p.id == "p-cdp")
+            .expect("matching item should exist");
         assert_eq!(saved.cookies.len(), 1);
         assert_eq!(saved.cookies[0].name, "auth");
         assert_eq!(saved.cookies[0].value, "persisted-jwt");
