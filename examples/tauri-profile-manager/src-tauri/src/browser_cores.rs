@@ -11,6 +11,7 @@ use seleniumbase_rs::Browser;
 use seleniumbase_rs::browser::binaries::{self, Platform};
 use seleniumbase_rs::undetected::patcher::find_system_chrome;
 use serde::{Deserialize, Serialize};
+use specta::Type;
 use tokio::io::{AsyncWriteExt as _, BufWriter};
 
 const MANIFEST_FILE: &str = "core.json";
@@ -56,7 +57,7 @@ async fn remove_partial_download(path: &Path) {
 }
 
 /// Origin of a discovered browser core.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserCoreSource {
     System,
@@ -64,9 +65,10 @@ pub enum BrowserCoreSource {
 }
 
 /// A locally available or managed browser binary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct BrowserCore {
     pub id: String,
+    #[specta(type = String)]
     pub path: PathBuf,
     pub kind: String,
     pub source: BrowserCoreSource,

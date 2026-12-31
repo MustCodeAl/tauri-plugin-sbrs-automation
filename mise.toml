@@ -53,6 +53,18 @@ run = ["bun install --frozen-lockfile", "bun run check"]
 description = "Rebuild src/bridge.js from src/bridge.ts through Bun"
 run = ["bun install --frozen-lockfile", "bun run bridge"]
 
+[tasks.profile-manager-typecheck]
+description = "Type-check examples/tauri-profile-manager TypeScript frontend (tsc --noEmit)"
+run = "bunx tsc --noEmit -p examples/tauri-profile-manager/tsconfig.json"
+
+[tasks.profile-manager-build]
+description = "Bundle examples/tauri-profile-manager TypeScript frontend into public/"
+dir = "examples/tauri-profile-manager"
+run = [
+  "bun build ./src/main.ts --outfile ./public/app.js --target browser --format esm --sourcemap=linked",
+  "bun build ./src/toolbar.ts --outfile ./public/toolbar.js --target browser --format esm --sourcemap=linked",
+]
+
 [tasks.doc]
 description = "Rustdoc with warnings as errors"
 env = { CARGO_BUILD_JOBS = "2", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", RUSTDOCFLAGS = "-D warnings" }

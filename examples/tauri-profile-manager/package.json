@@ -4,6 +4,11 @@
   "version": "0.4.0",
   "type": "module",
   "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build:ui": "bun build ./src/main.ts --outfile ./public/app.js --target browser --format esm --sourcemap=linked && bun build ./src/toolbar.ts --outfile ./public/toolbar.js --target browser --format esm --sourcemap=linked",
+    "types": "SB_UPDATE_TYPES=1 cargo nextest run --manifest-path src-tauri/Cargo.toml -E 'test(typescript_bindings)'",
+    "dev": "bun run build:ui && tauri dev",
+    "build": "bun run build:ui && tauri build",
     "tauri": "tauri"
   },
   "devDependencies": {
