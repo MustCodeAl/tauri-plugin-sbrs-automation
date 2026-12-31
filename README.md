@@ -214,7 +214,7 @@ tauri-plugin-sbrs-automation = { git = "https://github.com/MustCodeAl/tauri-plug
 ```
 
 The feature brings the seleniumbase-rs library (from git, pinned to release tags
-`v0.19.1` / `v0.19.0`; the lockfile holds the exact commits). The whole plugin needs **Rust 1.101**,
+`v0.20.0`; the lockfile holds the exact commits). The whole plugin needs **Rust 1.101**,
 the library's minimum and the newest stable. A git dependency also keeps the plugin off crates.io.
 
 A fingerprint's `StealthPlan` has two parts, and each webview takes what it

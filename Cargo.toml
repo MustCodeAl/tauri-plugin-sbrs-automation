@@ -28,17 +28,17 @@ harness = false
 required-features = ["cdp"]
 
 [dependencies]
-tauri = { version = "=3.0.0-alpha.6", default-features = false }
+tauri = { version = "=3.0.0-alpha.7", default-features = false }
 serde_json = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1.54", default-features = false, features = ["net", "rt"] }
+tokio = { version = "1.55", default-features = false, features = ["net", "rt"] }
 # Feature `stealth` only. Matching git URLs and release tags so Cargo unifies `seleniumbase-rs`
 # across the plugin, `seleniumbase-rs-stealth`, and any app that depends on them.
 seleniumbase-rs = { version = "0.20.0", git = "https://github.com/MustCodeAl/seleniumbase-rs", tag = "v0.20.0", default-features = false, optional = true }
 seleniumbase-rs-stealth = { version = "0.20.0", git = "https://github.com/MustCodeAl/seleniumbase-rs-stealth", tag = "v0.20.0", default-features = false, features = ["client"], optional = true }
 
 [build-dependencies]
-tauri-plugin = { version = "=3.0.0-alpha.4", features = ["build"] }
+tauri-plugin = { version = "=3.0.0-alpha.5", features = ["build"] }
 
 # Screenshots on macOS: WKWebView's own snapshot, encoded as PNG. Tauri
 # already builds these crates on macOS; only more of their features are used.
@@ -54,7 +54,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std"
 [dev-dependencies]
 sha2 = "0.11"
 # The `stealth` tests drive the library over a fake channel.
-tokio = { version = "1.54", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1.55", features = ["macros", "rt", "sync", "time"] }
 
 [lints.rust]
 ambiguous_negative_literals = "warn"

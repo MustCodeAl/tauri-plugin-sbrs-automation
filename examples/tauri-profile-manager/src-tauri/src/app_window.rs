@@ -360,7 +360,7 @@ impl ProfileWindow {
                 .position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
                 .size(LogicalSize::new(WIDTH, HEIGHT - TOOLBAR_HEIGHT))
                 .incognito(true)
-                .data_store_identifier(data_store_id(&label))
+                .profile_identifier(data_store_id(&label))
                 .initialization_script_for_all_frames(plan.init_script())
                 .on_page_load(move |page, payload| {
                     let report = json!({
