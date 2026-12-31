@@ -776,11 +776,9 @@ mod tests {
 
     #[test]
     fn a_profile_needs_a_name() {
-        let new: NewProfile = serde_json::from_value(serde_json::json!({
-            "name": "   ",
-            "container_url": "http://localhost:4444",
-        }))
-        .expect("deserialize JSON value");
+        let new: NewProfile =
+            serde_json::from_str(r#"{"name":"   ","container_url":"http://localhost:4444"}"#)
+                .expect("deserialize JSON value");
 
         assert!(Profile::from_new("p".to_owned(), new).is_err());
     }

@@ -680,7 +680,9 @@ mod tests {
 
     #[test]
     fn json_covers_ignores_added_defaults_and_nulls_but_not_changes() {
-        let legacy = json!({ "a": 1, "b": null, "c": { "d": [1, 2.0] } });
+        let legacy: serde_json::Value =
+            serde_json::from_str(r#"{"a":1,"b":null,"c":{"d":[1,2.0]}}"#)
+                .expect("valid JSON fixture");
 
         assert!(json_covers(
             &legacy,
