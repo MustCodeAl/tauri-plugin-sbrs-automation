@@ -286,3 +286,29 @@ chrome:
     - chromium --version
   script:
     - mise exec -- cargo test --manifest-path examples/tauri-profile-manager/src-tauri/Cargo.toml --lib real_chrome_end_to_end -- --ignored --nocapture --test-threads=1
+
+# Test coverage summary via cargo-llvm-cov + nextest.
+coverage:
+  extends:
+    - .rust
+    - .mbx_cache
+  rules:
+    - !reference [.rules_automatic]
+  timeout: 1h
+  variables:
+    MISE_ENABLE_TOOLS: rust,cargo-nextest,node
+    CARGO_EXTRA_TOOLS_DIR: $CI_PROJECT_DIR/.cargo-extra-tools
+  cache:
+    key: "llvm-cov-tauri-amd64-${RUST_VERSION}"
+    paths:
+      - .cargo-extra-tools/
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+      - .mbx/
+    when: always
+  script:
+    - export PATH="$CARGO_EXTRA_TOOLS_DIR/bin:$PATH"
+    - mise exec -- rustup component add llvm-tools-preview
+    - command -v cargo-llvm-cov >/dev/null || mise exec -- cargo install --locked --root "$CARGO_EXTRA_TOOLS_DIR" cargo-llvm-cov
+    - mise exec -- cargo llvm-cov nextest --summary-only
