@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0] - 2026-12-31
+
+### Added
+
+- **Profile Manager `design.md` & strict TypeScript frontend (`examples/tauri-profile-manager/`)**: Replaced plain JavaScript sources with modular strict TypeScript (`src/*.ts`) bundled into `public/` (`app.js`, `toolbar.js`), added `specta`-generated TypeScript bindings (`src/generated_types.ts`), and added `profile-manager-typecheck` / `profile-manager-build` mise tasks.
+
+### Changed
+
+- **Migrated WebDriver HTTP server from `tiny_http` to `axum 0.8` (`Cargo.toml`, `src/webdriver.rs`)**: Runs the loopback W3C WebDriver endpoint on Tokio/Hyper 1 without spawning a separate blocking HTTP stack, eliminating `tiny_http` and its extra crates.
+- **Sync with `seleniumbase-rs` `v0.20.0` & `seleniumbase-rs-stealth` `v0.20.0`**: Updated dependency pins in both the plugin crate and the Profile Manager example, added Apache-2.0 alongside MIT (`LICENSE-MIT`, `LICENSE-APACHE`), and removed bare `.unwrap()` calls in tests.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
