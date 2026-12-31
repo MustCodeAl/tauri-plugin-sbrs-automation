@@ -1,13 +1,19 @@
 //! The loopback HTTP server that carries WebDriver requests to the [`Driver`].
 
-use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
 use std::thread;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
 
 use crate::webdriver::{Bridge, Driver};
 
 /// Bodies larger than this are cut (WebDriver bodies are small).
-const MAX_BODY: u64 = 16 * 1024 * 1024;
+const MAX_BODY: usize = 16 * 1024 * 1024;
 
 /// The server URL to give a WebDriver client. It ends with `/`: clients join
 /// each command path (`session`, ...) to it as a relative URL, which would
@@ -42,47 +48,100 @@ pub fn start<B: Bridge + 'static>(
     }
 }
 
-/// Serves `driver` on `addr` from a thread of its own, one request at a time,
-/// and returns the address it listens on.
+async fn handle_webdriver<B: Bridge + 'static>(
+    State(driver): State<Arc<Driver<B>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let method_str = method.as_str().to_owned();
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body_bytes = body.to_vec();
+
+    let response = tokio::task::spawn_blocking(move || {
+        driver.handle(&method_str, &path_and_query, origin.as_deref(), &body_bytes)
+    })
+    .await;
+
+    let (status, data) = match response {
+        Ok(reply) => {
+            let status =
+                StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let data = serde_json::to_vec(&reply.body).unwrap_or_default();
+            (status, data)
+        }
+        Err(error) => {
+            let payload = serde_json::json!({
+                "value": {
+                    "error": "unknown error",
+                    "message": format!("driver worker failed: {error}"),
+                    "stacktrace": "",
+                }
+            });
+            let data = serde_json::to_vec(&payload).unwrap_or_default();
+            (StatusCode::INTERNAL_SERVER_ERROR, data)
+        }
+    };
+
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        data,
+    )
+}
+
+/// Serves `driver` on `addr` over Axum HTTP/1.1, reusing an active Tokio runtime
+/// when available (such as Tauri's async runtime) or spawning a dedicated
+/// single-threaded runtime otherwise, and returns the bound address.
 ///
 /// # Errors
 ///
-/// When the address cannot be bound or the thread cannot start.
+/// When the address cannot be bound or the server thread cannot start.
 pub fn spawn<B: Bridge + 'static>(
     addr: SocketAddr,
     driver: Driver<B>,
 ) -> std::io::Result<SocketAddr> {
-    let server = tiny_http::Server::http(addr).map_err(std::io::Error::other)?;
-    let local = server.server_addr().to_ip().unwrap_or(addr);
+    let std_listener = TcpListener::bind(addr)?;
+    let local = std_listener.local_addr()?;
+    std_listener.set_nonblocking(true)?;
+
+    let app = Router::new()
+        .fallback(handle_webdriver::<B>)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(Arc::new(driver));
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let listener = tokio::net::TcpListener::from_std(std_listener)?;
+        handle.spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("tauri-plugin-sbrs-automation: WebDriver server stopped: {error}");
+            }
+        });
+        return Ok(local);
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let listener = {
+        let _enter = runtime.enter();
+        tokio::net::TcpListener::from_std(std_listener)?
+    };
     thread::Builder::new()
         .name("sbrs-automation".to_owned())
         .spawn(move || {
-            for mut request in server.incoming_requests() {
-                let mut body = Vec::new();
-                // Ignore read errors because unreadable bodies are handled as empty requests.
-                let _ = request.as_reader().take(MAX_BODY).read_to_end(&mut body);
-                let origin = request
-                    .headers()
-                    .iter()
-                    .find(|header| header.field.equiv("Origin"))
-                    .map(|header| header.value.as_str().to_owned());
-                let response = driver.handle(
-                    request.method().as_str(),
-                    request.url(),
-                    origin.as_deref(),
-                    &body,
-                );
-                let data = serde_json::to_vec(&response.body).unwrap_or_default();
-                let mut reply =
-                    tiny_http::Response::from_data(data).with_status_code(response.status);
-                if let Ok(header) =
-                    tiny_http::Header::from_bytes("Content-Type", "application/json; charset=utf-8")
-                {
-                    reply = reply.with_header(header);
+            runtime.block_on(async move {
+                if let Err(error) = axum::serve(listener, app).await {
+                    eprintln!("tauri-plugin-sbrs-automation: WebDriver server stopped: {error}");
                 }
-                // Ignore respond errors because the client may have disconnected before reading.
-                let _ = request.respond(reply);
-            }
+            });
         })?;
     Ok(local)
 }
@@ -92,7 +151,7 @@ mod tests {
     use super::*;
     use crate::webdriver::WebDriverError;
     use serde_json::Value;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
 
