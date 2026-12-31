@@ -114,10 +114,6 @@ run = "unsloppy dsm"
 description = "Analyze latest cargo build --timings HTML and rank slowest/duplicate crates"
 run = "unsloppy timings"
 
-[tasks.tokensave-sync]
-description = "Synchronize the local TokenSave code graph index"
-run = "tokensave sync"
-
 [tasks.gate]
 description = "Run unsloppy-gate (fmt, clippy, nextest + doctests, doc, deny, shear, deslopfy, deslop-please, BeautifulRust, TS checks)"
 run = [{ task = "unsloppy-gate" }]
